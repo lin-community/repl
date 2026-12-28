@@ -1,6 +1,6 @@
 //! Non-OS fallback stubs for `:lin`, `:load`, and `:time` on sandboxed targets (e.g. wasm/js).
 
-@file:When(!(BuildTarget.HAS_FS && BuildTarget.HAS_PROCESS))
+@file:When(!(BuildTarget.HAS_FS && BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS))
 
 import std.strings
 

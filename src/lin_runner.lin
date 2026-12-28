@@ -1,6 +1,6 @@
 //! Isolated temporary-module runner for `:lin` incremental snippets.
 
-@file:When(BuildTarget.HAS_FS && BuildTarget.HAS_PROCESS)
+@file:When(BuildTarget.HAS_FS && BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS)
 
 import std.fs
 import std.os

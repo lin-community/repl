@@ -89,3 +89,20 @@ fun TestBalanceHistoryAndAdversarialInputs(t: ^testing.Test) {
 	let ok = s.Step("safe + 23")
 	t.Equal(ok.output, "123")
 }
+
+@When(BuildTarget.HAS_FS && BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS && BuildTarget.IS_UNIX)
+@Test
+fun TestConcurrentPipeDrainLargeOutputNoDeadlock(t: ^testing.Test) {
+	// Emit >160 KiB to stdout AND >96 KiB to stderr (both exceed typical 64 KiB OS pipe buffers).
+	let script = "i=0; while [ $i -lt 2560 ]; do printf '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\\n'; i=$((i+1)); done; " + "j=0; while [ $j -lt 1536 ]; do printf 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\\n' 1>&2; j=$((j+1)); done"
+	let res = match RunCommandBounded("/bin/sh", ["-c", script], "", 5000) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(res.exitCode, 0)
+	t.Equal(res.stdout.Len(), 2560 * 64)
+	t.Equal(res.stderr.Len(), 1536 * 64)
+}

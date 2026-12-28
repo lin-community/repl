@@ -8,6 +8,8 @@ import std.process
 import std.strings
 import std.time
 
+const MAX_CAPTURE_BYTES: I64 = 1048576
+
 /// Result of executing an isolated `:lin` snippet or `:load` file.
 pub struct LinRunResult {
 	pub stdout: String
@@ -43,7 +45,7 @@ pub fun ReadLoadScript(path: String) -> String ! ReplError {
 		.Ok(m) => m
 		.Err(e) => return .Err(ReplError.New(.Io, "failed to stat '" + t + "': " + e.ToString()))
 	}
-	if meta.size > 1048576 {
+	if meta.size > MAX_CAPTURE_BYTES {
 		return .Err(ReplError.New(.LimitExceeded, ":load script exceeds 1 MiB limit"))
 	}
 	match fs.ReadText(t) {
@@ -52,15 +54,183 @@ pub fun ReadLoadScript(path: String) -> String ! ReplError {
 	}
 }
 
+fun DrainStdoutPipe(soVal: process.ChildStdout, maxBytes: I64) -> String {
+	var so = soVal
+	defer {
+		so.Close()
+	}
+	let sb = StringBuilder.WithCapacity(4096)
+	let chunk = List[U8].WithCapacity(4096)
+	var kept: I64 = 0
+	var truncated = false
+	for true {
+		match so.Read(chunk, 4096) {
+			.Ok(n) => {
+				if n <= 0 {
+					break
+				}
+				if kept < maxBytes {
+					let rem = maxBytes - kept
+					let take = if n <= rem { n } else { rem }
+					sb.Append(String.FromBytes(chunk.AsSlice()[0..take]))
+					kept += take
+					if take < n {
+						truncated = true
+					}
+				} else {
+					truncated = true
+				}
+			}
+			.Err(_) => break
+		}
+	}
+	if truncated {
+		sb.Append("\n...[output truncated at 1 MiB]")
+	}
+	sb.Build()
+}
+
+fun DrainStderrPipe(seVal: process.ChildStderr, maxBytes: I64) -> String {
+	var se = seVal
+	defer {
+		se.Close()
+	}
+	let sb = StringBuilder.WithCapacity(4096)
+	let chunk = List[U8].WithCapacity(4096)
+	var kept: I64 = 0
+	var truncated = false
+	for true {
+		match se.Read(chunk, 4096) {
+			.Ok(n) => {
+				if n <= 0 {
+					break
+				}
+				if kept < maxBytes {
+					let rem = maxBytes - kept
+					let take = if n <= rem { n } else { rem }
+					sb.Append(String.FromBytes(chunk.AsSlice()[0..take]))
+					kept += take
+					if take < n {
+						truncated = true
+					}
+				} else {
+					truncated = true
+				}
+			}
+			.Err(_) => break
+		}
+	}
+	if truncated {
+		sb.Append("\n...[stderr truncated at 1 MiB]")
+	}
+	sb.Build()
+}
+
+/// Runs `program` with `args` inside `cwd`, concurrently draining stdout/stderr pipes
+/// (bounded to `MAX_CAPTURE_BYTES` each) to prevent >64 KiB pipe deadlocks and OOM.
+pub fun RunCommandBounded(
+	program: String,
+	args: List[String],
+	cwd: String,
+	timeoutMs: I64,
+) -> LinRunResult ! ReplError {
+	let limitMs = if timeoutMs > 0 { timeoutMs } else { 15000 }
+	var cmd = process.Command.New(program)
+	var ai: I64 = 0
+	for ai < args.Len() {
+		cmd.Arg(args[ai])
+		ai += 1
+	}
+	if cwd.Len() > 0 {
+		cmd.CurrentDir(cwd)
+	}
+	cmd.Stdout(.Piped)
+	cmd.Stderr(.Piped)
+	var child = match cmd.Spawn() {
+		.Ok(c) => c
+		.Err(e) => return .Err(ReplError.New(.Unavailable, "failed to launch '" + program + "': " + e.ToString()))
+	}
+	defer {
+		child.Close()
+	}
+
+	// Drain both pipes concurrently right after Spawn so writes beyond ~64 KiB never block.
+	let outTask = match child.TakeStdout() {
+		.Some(p) => Option[Task[String]].Some(spawn DrainStdoutPipe(p, MAX_CAPTURE_BYTES))
+		.None => Option[Task[String]].None
+	}
+	let errTask = match child.TakeStderr() {
+		.Some(p) => Option[Task[String]].Some(spawn DrainStderrPipe(p, MAX_CAPTURE_BYTES))
+		.None => Option[Task[String]].None
+	}
+
+	let startNs = time.NowNanos()
+	var exitCode: I64 = -1
+	var done = false
+	var timedOut = false
+	for !done {
+		match child.TryWait() {
+			.Ok(opt) => {
+				match opt {
+					.Some(code) => {
+						exitCode = code
+						done = true
+					}
+					.None => {
+						let elapsedMs = time.ElapsedNanos(startNs) / 1000000
+						if elapsedMs >= limitMs {
+							_ = child.Kill()
+							_ = child.Wait()
+							timedOut = true
+							done = true
+						} else {
+							time.SleepMillis(10)
+						}
+					}
+				}
+			}
+			.Err(e) => {
+				_ = child.Kill()
+				_ = child.Wait()
+				match outTask {
+					.Some(t) => {
+						_ = t.Join()
+					}
+					.None => {}
+				}
+				match errTask {
+					.Some(t) => {
+						_ = t.Join()
+					}
+					.None => {}
+				}
+				return .Err(ReplError.New(.Io, "failed waiting for '" + program + "': " + e.ToString()))
+			}
+		}
+	}
+
+	let stdoutStr = match outTask {
+		.Some(t) => t.Join()
+		.None => ""
+	}
+	let stderrStr = match errTask {
+		.Some(t) => t.Join()
+		.None => ""
+	}
+	if timedOut {
+		return .Err(ReplError.New(.Timeout, ":lin execution timed out after " + limitMs.ToString() + "ms"))
+	}
+	.Ok(LinRunResult{ stdout: stdoutStr; stderr: stderrStr; exitCode: exitCode })
+}
+
 /// Builds a minimal isolated temp package combining accumulated `defs` and `snippet`,
-/// runs `linBin run` with `timeoutMs`, captures stdout/stderr, and always removes the temp dir.
+/// runs `linBin run` with `timeoutMs`, captures stdout/stderr concurrently, and always removes the temp dir.
 pub fun RunLinSnippet(linBin: String, defs: List[String], snippet: String, timeoutMs: I64) -> LinRunResult ! ReplError {
 	let bin = if linBin.Trim().Len() > 0 {
 		linBin.Trim()
 	} else {
 		"lin"
 	}
-	let limitMs = if timeoutMs > 0 { timeoutMs } else { 15000 }
 	let dir = os.TempDir() + "/lin_repl_run_" + time.NowNanos().ToString()
 	let srcDir = dir + "/src"
 	match fs.EnsureDir(srcDir) {
@@ -96,87 +266,7 @@ pub fun RunLinSnippet(linBin: String, defs: List[String], snippet: String, timeo
 		.Err(e) => return .Err(ReplError.New(.Io, "failed to write temp main.lin: " + e.ToString()))
 	}
 
-	var cmd = process.Command.New(bin)
-	cmd.Arg("run")
-	cmd.CurrentDir(dir)
-	cmd.Stdout(.Piped)
-	cmd.Stderr(.Piped)
-	var child = match cmd.Spawn() {
-		.Ok(c) => c
-		.Err(e) => return .Err(ReplError.New(.Unavailable, "failed to launch '" + bin + "': " + e.ToString()))
-	}
-	defer {
-		child.Close()
-	}
-
-	let startNs = time.NowNanos()
-	var exitCode: I64 = -1
-	var done = false
-	for !done {
-		match child.TryWait() {
-			.Ok(opt) => {
-				match opt {
-					.Some(code) => {
-						exitCode = code
-						done = true
-					}
-					.None => {
-						let elapsedMs = time.ElapsedNanos(startNs) / 1000000
-						if elapsedMs >= limitMs {
-							_ = child.Kill()
-							_ = child.Wait()
-							return .Err(ReplError.New(.Timeout, ":lin execution timed out after " + limitMs.ToString() + "ms"))
-						}
-						time.SleepMillis(10)
-					}
-				}
-			}
-			.Err(e) => return .Err(ReplError.New(.Io, "failed waiting for '" + bin + "': " + e.ToString()))
-		}
-	}
-
-	let outBuf = StringBuilder.New()
-	match child.TakeStdout() {
-		.Some(soVal) => {
-			var so = soVal
-			let chunk = List[U8].WithCapacity(4096)
-			for true {
-				match so.Read(chunk, 4096) {
-					.Ok(n) => {
-						if n <= 0 {
-							break
-						}
-						outBuf.Append(String.FromBytes(chunk.AsSlice()[0..n]))
-					}
-					.Err(_) => break
-				}
-			}
-			so.Close()
-		}
-		.None => {}
-	}
-	let errBuf = StringBuilder.New()
-	match child.TakeStderr() {
-		.Some(seVal) => {
-			var se = seVal
-			let chunk = List[U8].WithCapacity(4096)
-			for true {
-				match se.Read(chunk, 4096) {
-					.Ok(n) => {
-						if n <= 0 {
-							break
-						}
-						errBuf.Append(String.FromBytes(chunk.AsSlice()[0..n]))
-					}
-					.Err(_) => break
-				}
-			}
-			se.Close()
-		}
-		.None => {}
-	}
-
-	.Ok(LinRunResult{ stdout: outBuf.Build(); stderr: errBuf.Build(); exitCode: exitCode })
+	RunCommandBounded(bin, ["run"], dir, timeoutMs)
 }
 
 /// Returns monotonic nanoseconds for `:time` meta command.

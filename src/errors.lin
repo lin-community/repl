@@ -1,0 +1,75 @@
+//! Structured error types for `repl`.
+
+/// Error categories emitted by REPL balancing, evaluation, meta commands, and `:lin` runner.
+pub enum ReplErrorKind {
+	Syntax
+	Eval
+	Command
+	Io
+	LimitExceeded
+	Timeout
+	Unavailable
+}
+
+def ReplErrorKind: Eq {
+	pub fun Eq(self, other: ReplErrorKind) -> Bool {
+		match self {
+			.Syntax => match other {
+				.Syntax => true
+				_ => false
+			}
+			.Eval => match other {
+				.Eval => true
+				_ => false
+			}
+			.Command => match other {
+				.Command => true
+				_ => false
+			}
+			.Io => match other {
+				.Io => true
+				_ => false
+			}
+			.LimitExceeded => match other {
+				.LimitExceeded => true
+				_ => false
+			}
+			.Timeout => match other {
+				.Timeout => true
+				_ => false
+			}
+			.Unavailable => match other {
+				.Unavailable => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Syntax => "Syntax"
+			.Eval => "Eval"
+			.Command => "Command"
+			.Io => "Io"
+			.LimitExceeded => "LimitExceeded"
+			.Timeout => "Timeout"
+			.Unavailable => "Unavailable"
+		}
+	}
+}
+
+/// Structured REPL error with kind and user-facing message.
+pub struct ReplError {
+	pub kind: ReplErrorKind
+	pub message: String
+}
+
+def ReplError {
+	pub fun New(kind: ReplErrorKind, message: String) -> ReplError {
+		ReplError{ kind: kind; message: message }
+	}
+
+	pub fun ToString(self) -> String {
+		"repl[" + self.kind.ToString() + "]: " + self.message
+	}
+}

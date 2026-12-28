@@ -1,0 +1,101 @@
+//! Bounded REPL command history with consecutive deduplication and reverse substring search.
+
+import std.strings
+
+/// Bounded ring-like command history with cursor navigation.
+pub struct History {
+	entries: List[String]
+	maxEntries: I64
+	cursor: I64
+}
+
+def History {
+	pub fun New(maxEntries: I64) -> History {
+		let cap = if maxEntries > 0 { maxEntries } else { 256 }
+		History{ entries: []; maxEntries: cap; cursor: 0 }
+	}
+
+	pub fun Len(self) -> I64 {
+		self.entries.Len()
+	}
+
+	/// Appends `entry` unless empty or identical to the most recent entry, and resets cursor.
+	pub fun Push(var self, entry: String) {
+		let trimmed = entry.Trim()
+		if trimmed.Len() == 0 {
+			return
+		}
+		if self.entries.Len() > 0 && self.entries[self.entries.Len() - 1] == trimmed {
+			self.cursor = self.entries.Len()
+			return
+		}
+		if self.entries.Len() >= self.maxEntries {
+			// Compact by dropping the oldest entry while keeping bounded memory.
+			let next = List[String].WithCapacity(self.maxEntries)
+			var i: I64 = 1
+			for i < self.entries.Len() {
+				next.Push(self.entries[i])
+				i += 1
+			}
+			self.entries = next
+		}
+		self.entries.Push(trimmed)
+		self.cursor = self.entries.Len()
+	}
+
+	pub fun ResetCursor(var self) {
+		self.cursor = self.entries.Len()
+	}
+
+	/// Moves backward one entry in history, returning `.None` when empty.
+	pub fun Prev(var self) -> ?String {
+		if self.entries.Len() == 0 {
+			return .None
+		}
+		if self.cursor > 0 {
+			self.cursor -= 1
+		}
+		.Some(self.entries[self.cursor])
+	}
+
+	/// Moves forward one entry in history, returning `.None` past the newest entry.
+	pub fun Next(var self) -> ?String {
+		if self.cursor >= self.entries.Len() {
+			return .None
+		}
+		self.cursor += 1
+		if self.cursor >= self.entries.Len() {
+			return .None
+		}
+		.Some(self.entries[self.cursor])
+	}
+
+	/// Searches backward for the most recent entry containing `query`.
+	pub fun SearchReverse(self, query: String) -> ?String {
+		let q = query.Trim()
+		if q.Len() == 0 {
+			if self.entries.Len() == 0 {
+				return .None
+			}
+			return .Some(self.entries[self.entries.Len() - 1])
+		}
+		var i = self.entries.Len() - 1
+		for i >= 0 {
+			if self.entries[i].Contains(q) {
+				return .Some(self.entries[i])
+			}
+			i -= 1
+		}
+		.None
+	}
+
+	pub fun All(self) -> List[String] {
+		let out = List[String].WithCapacity(self.entries.Len())
+		var i: I64 = 0
+		for i < self.entries.Len() {
+			out.Push(self.entries[i])
+			i += 1
+		}
+		out
+	}
+}

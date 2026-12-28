@@ -1,0 +1,40 @@
+//! Non-OS fallback stubs for `:lin`, `:load`, and `:time` on sandboxed targets (e.g. wasm/js).
+
+@file:When(!(BuildTarget.HAS_FS && BuildTarget.HAS_PROCESS))
+
+import std.strings
+
+/// Result of executing an isolated `:lin` snippet.
+pub struct LinRunResult {
+	pub stdout: String
+	pub stderr: String
+	pub exitCode: I64
+}
+
+pub fun ValidateLoadPath(path: String) -> Unit ! ReplError {
+	let t = path.Trim()
+	if t.Len() == 0 {
+		return .Err(ReplError.New(.Io, ":load requires a file path"))
+	}
+	if t.Contains("..") {
+		return .Err(ReplError.New(.Io, ":load path must not contain '..' traversal"))
+	}
+	.Ok(.())
+}
+
+pub fun ReadLoadScript(path: String) -> String ! ReplError {
+	try ValidateLoadPath(path)
+	.Err(ReplError.New(.Unavailable, ":load is unavailable on this target"))
+}
+
+pub fun RunLinSnippet(linBin: String, defs: List[String], snippet: String, timeoutMs: I64) -> LinRunResult ! ReplError {
+	_ = linBin
+	_ = defs
+	_ = snippet
+	_ = timeoutMs
+	.Err(ReplError.New(.Unavailable, ":lin execution is unavailable on this target"))
+}
+
+pub fun MonotonicNowNanos() -> I64 {
+	0
+}

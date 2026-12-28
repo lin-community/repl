@@ -1,0 +1,54 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+struct BenchReplHolder {
+	s: ReplSession
+	idx: I64
+}
+
+@Bench
+fun BenchSessionEvalTurn(b: ^testing.Bench) {
+	var init = ReplSession.New(ReplOptions{ noColor: true })
+	_ = init.Step("let a = 10")
+	_ = init.Step("let b = 20")
+	let holder = box BenchReplHolder{ s: init; idx: 0 }
+	let exprs = ["a + b * 2", "(a + b) * (b - a)", "a * 3 + b"]
+	b.Iter { =>
+		let e = exprs[holder.idx % 3]
+		holder.idx = holder.idx + 1
+		let res = holder.s.Step(e)
+		b.Keep(res.output.Len())
+	}
+}
+
+@Bench
+fun BenchHistorySearch1000(b: ^testing.Bench) {
+	var h = History.New(1000)
+	var i: I64 = 0
+	for i < 1000 {
+		h.Push("let item_" + i.ToString() + " = " + i.ToString())
+		i += 1
+	}
+	b.Iter { =>
+		let hit = h.SearchReverse("item_42")
+		b.Keep(match hit {
+			.Some(s) => s.Len()
+			.None => 0
+		})
+	}
+}
+
+@Bench
+fun BenchCheckInputBalance(b: ^testing.Bench) {
+	let sample = #"{"items":[1,2,(3+4),{"k":"value with (parens)"}]}"#
+	b.Iter { =>
+		let st = CheckInputComplete(sample)
+		let code = match st {
+			.Complete => 1
+			.Incomplete => 2
+			.Error(_) => 3
+		}
+		b.Keep(code)
+	}
+}

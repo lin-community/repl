@@ -1,0 +1,185 @@
+//! Isolated temporary-module runner for `:lin` incremental snippets.
+
+@file:When(BuildTarget.HAS_FS && BuildTarget.HAS_PROCESS)
+
+import std.fs
+import std.os
+import std.process
+import std.strings
+import std.time
+
+/// Result of executing an isolated `:lin` snippet or `:load` file.
+pub struct LinRunResult {
+	pub stdout: String
+	pub stderr: String
+	pub exitCode: I64
+}
+
+/// Validates a path passed to `:load` (rejects empty paths, NUL bytes, and `..` traversal).
+pub fun ValidateLoadPath(path: String) -> Unit ! ReplError {
+	let t = path.Trim()
+	if t.Len() == 0 {
+		return .Err(ReplError.New(.Io, ":load requires a file path"))
+	}
+	var i: I64 = 0
+	for i < t.Len() {
+		let b = t.ByteAt(i)
+		if b == 0u8 || b == b'\r' || b == b'\n' {
+			return .Err(ReplError.New(.Io, ":load path contains invalid control byte"))
+		}
+		i += 1
+	}
+	if t.Contains("..") {
+		return .Err(ReplError.New(.Io, ":load path must not contain '..' traversal"))
+	}
+	.Ok(.())
+}
+
+/// Reads UTF-8 lines from `path` (bounded to 1 MiB) for `:load`.
+pub fun ReadLoadScript(path: String) -> String ! ReplError {
+	try ValidateLoadPath(path)
+	let t = path.Trim()
+	let meta = match fs.Stat(t) {
+		.Ok(m) => m
+		.Err(e) => return .Err(ReplError.New(.Io, "failed to stat '" + t + "': " + e.ToString()))
+	}
+	if meta.size > 1048576 {
+		return .Err(ReplError.New(.LimitExceeded, ":load script exceeds 1 MiB limit"))
+	}
+	match fs.ReadText(t) {
+		.Ok(s) => .Ok(s)
+		.Err(e) => .Err(ReplError.New(.Io, "failed to read '" + t + "': " + e.ToString()))
+	}
+}
+
+/// Builds a minimal isolated temp package combining accumulated `defs` and `snippet`,
+/// runs `linBin run` with `timeoutMs`, captures stdout/stderr, and always removes the temp dir.
+pub fun RunLinSnippet(linBin: String, defs: List[String], snippet: String, timeoutMs: I64) -> LinRunResult ! ReplError {
+	let bin = if linBin.Trim().Len() > 0 {
+		linBin.Trim()
+	} else {
+		"lin"
+	}
+	let limitMs = if timeoutMs > 0 { timeoutMs } else { 15000 }
+	let dir = os.TempDir() + "/lin_repl_run_" + time.NowNanos().ToString()
+	let srcDir = dir + "/src"
+	match fs.EnsureDir(srcDir) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(ReplError.New(.Io, "failed to create temp dir: " + e.ToString()))
+	}
+	defer {
+		_ = fs.RemoveAll(dir)
+	}
+	let manifest = """
+		[package]
+		name = "repl_snippet"
+		version = "0.1.0"
+		entry = "src"
+
+		"""
+	match fs.WriteText(dir + "/lin.toml", manifest) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(ReplError.New(.Io, "failed to write temp lin.toml: " + e.ToString()))
+	}
+	let sb = StringBuilder.WithCapacity(256 + snippet.Len())
+	var i: I64 = 0
+	for i < defs.Len() {
+		sb.Append(defs[i])
+		sb.AppendByte(b'\n')
+		i += 1
+	}
+	sb.Append("fun main() {\n")
+	sb.Append(snippet)
+	sb.Append("\n}\n")
+	match fs.WriteText(srcDir + "/main.lin", sb.Build()) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(ReplError.New(.Io, "failed to write temp main.lin: " + e.ToString()))
+	}
+
+	var cmd = process.Command.New(bin)
+	cmd.Arg("run")
+	cmd.CurrentDir(dir)
+	cmd.Stdout(.Piped)
+	cmd.Stderr(.Piped)
+	var child = match cmd.Spawn() {
+		.Ok(c) => c
+		.Err(e) => return .Err(ReplError.New(.Unavailable, "failed to launch '" + bin + "': " + e.ToString()))
+	}
+	defer {
+		child.Close()
+	}
+
+	let startNs = time.NowNanos()
+	var exitCode: I64 = -1
+	var done = false
+	for !done {
+		match child.TryWait() {
+			.Ok(opt) => {
+				match opt {
+					.Some(code) => {
+						exitCode = code
+						done = true
+					}
+					.None => {
+						let elapsedMs = time.ElapsedNanos(startNs) / 1000000
+						if elapsedMs >= limitMs {
+							_ = child.Kill()
+							_ = child.Wait()
+							return .Err(ReplError.New(.Timeout, ":lin execution timed out after " + limitMs.ToString() + "ms"))
+						}
+						time.SleepMillis(10)
+					}
+				}
+			}
+			.Err(e) => return .Err(ReplError.New(.Io, "failed waiting for '" + bin + "': " + e.ToString()))
+		}
+	}
+
+	let outBuf = StringBuilder.New()
+	match child.TakeStdout() {
+		.Some(soVal) => {
+			var so = soVal
+			let chunk = List[U8].WithCapacity(4096)
+			for true {
+				match so.Read(chunk, 4096) {
+					.Ok(n) => {
+						if n <= 0 {
+							break
+						}
+						outBuf.Append(String.FromBytes(chunk.AsSlice()[0..n]))
+					}
+					.Err(_) => break
+				}
+			}
+			so.Close()
+		}
+		.None => {}
+	}
+	let errBuf = StringBuilder.New()
+	match child.TakeStderr() {
+		.Some(seVal) => {
+			var se = seVal
+			let chunk = List[U8].WithCapacity(4096)
+			for true {
+				match se.Read(chunk, 4096) {
+					.Ok(n) => {
+						if n <= 0 {
+							break
+						}
+						errBuf.Append(String.FromBytes(chunk.AsSlice()[0..n]))
+					}
+					.Err(_) => break
+				}
+			}
+			se.Close()
+		}
+		.None => {}
+	}
+
+	.Ok(LinRunResult{ stdout: outBuf.Build(); stderr: errBuf.Build(); exitCode: exitCode })
+}
+
+/// Returns monotonic nanoseconds for `:time` meta command.
+pub fun MonotonicNowNanos() -> I64 {
+	time.NowNanos()
+}

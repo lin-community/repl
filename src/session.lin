@@ -1,0 +1,386 @@
+//! Dual-mode REPL session: persistent `expr` evaluator, meta commands, and `:lin` runner.
+
+import ansi
+import expr
+import std.strings
+
+/// Result of processing a single submitted line in a `ReplSession`.
+pub struct TurnResult {
+	pub quit: Bool = false
+	pub continuing: Bool = false
+	pub output: String = ""
+	pub errText: String = ""
+}
+
+/// Configuration for a `ReplSession`.
+pub struct ReplOptions {
+	pub prompt: String = "lin> "
+	pub contPrompt: String = "... "
+	pub maxHistory: I64 = 512
+	pub noColor: Bool = false
+	pub linBinary: String = "lin"
+	pub linTimeoutMs: I64 = 15000
+}
+
+/// Stateful dual-mode REPL session preserving bindings and history across errors.
+pub struct ReplSession {
+	pub opts: ReplOptions
+	env: expr.Env
+	history: History
+	pending: String
+	linDefs: List[String]
+}
+
+fun ValueTypeName(v: expr.ExprValue) -> String {
+	match v {
+		.Null => "Null"
+		.Bool(_) => "Bool"
+		.Int(_) => "Int"
+		.Float(_) => "Float"
+		.Str(_) => "String"
+		.Arr(_) => "Array"
+		.Obj(_) => "Object"
+	}
+}
+
+fun IsIdentStart(b: U8) -> Bool {
+	(b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'_'
+}
+
+fun IsIdentContinue(b: U8) -> Bool {
+	IsIdentStart(b) || (b >= b'0' && b <= b'9')
+}
+
+/// Parses `let <ident> = <rhs>` if `src` is a variable binding statement.
+fun ParseLetBinding(src: String) -> ?struct(String, String) {
+	if !src.StartsWith("let ") && !src.StartsWith("let\t") {
+		return .None
+	}
+	let n = src.Len()
+	var i: I64 = 4
+	for i < n && (src.ByteAt(i) == b' ' || src.ByteAt(i) == b'\t') {
+		i += 1
+	}
+	if i >= n || !IsIdentStart(src.ByteAt(i)) {
+		return .None
+	}
+	let nameStart = i
+	for i < n && IsIdentContinue(src.ByteAt(i)) {
+		i += 1
+	}
+	let name = src.Slice(nameStart, i)
+	for i < n && (src.ByteAt(i) == b' ' || src.ByteAt(i) == b'\t') {
+		i += 1
+	}
+	if i >= n || src.ByteAt(i) != b'=' {
+		return .None
+	}
+	// Avoid misclassifying `==` as assignment.
+	if i + 1 < n && src.ByteAt(i + 1) == b'=' {
+		return .None
+	}
+	let rhs = src.Slice(i + 1, n).Trim()
+	.Some(.(name, rhs))
+}
+
+fun FormatErrorText(msg: String, noColor: Bool) -> String {
+	if noColor {
+		"error: " + msg
+	} else {
+		ansi.Red("error:") + " " + msg
+	}
+}
+
+fun HelpText() -> String {
+	"Commands:\n" + "  :help           Show this help message\n" +
+		"  :vars           List bound variables\n" +
+		"  :reset          Clear all variable bindings and :lin definitions\n" +
+		"  :type <expr>    Show evaluated type name of an expression\n" +
+		"  :time <expr>    Evaluate and print elapsed microseconds\n" +
+		"  :history        Show command history\n" +
+		"  :load <path>    Load and execute expressions from a file\n" +
+		"  :lin <code>     Run a Lin snippet in an isolated temp module\n" +
+		"  :quit / :q      Exit the REPL\n"
+}
+
+def ReplSession {
+	pub fun New(opts: ReplOptions) -> ReplSession {
+		let e: expr.Env = [:]
+		ReplSession{
+			opts: opts
+			env: e
+			history: History.New(opts.maxHistory)
+			pending: ""
+			linDefs: []
+		}
+	}
+
+	pub fun Default() -> ReplSession {
+		ReplSession.New(ReplOptions{})
+	}
+
+	/// Returns the active prompt (`prompt` for new input, `contPrompt` when inside a multi-line block).
+	pub fun CurrentPrompt(self) -> String {
+		if self.pending.Len() > 0 {
+			self.opts.contPrompt
+		} else {
+			self.opts.prompt
+		}
+	}
+
+	pub fun History(self) -> History {
+		self.history
+	}
+
+	pub fun VarCount(self) -> I64 {
+		self.env.Len()
+	}
+
+	pub fun EvalExpr(var self, code: String) -> expr.ExprValue ! ReplError {
+		let trimmed = code.Trim()
+		if trimmed.Len() == 0 {
+			return .Err(ReplError.New(.Syntax, "empty expression"))
+		}
+		match ParseLetBinding(trimmed) {
+			.Some(binding) => {
+				let name = binding.0
+				let rhs = binding.1
+				if rhs.Len() == 0 {
+					return .Err(ReplError.New(.Syntax, "missing expression after '='"))
+				}
+				let val = match expr.Eval(rhs, self.env) {
+					.Ok(v) => v
+					.Err(e) => return .Err(ReplError.New(.Eval, e.ToString()))
+				}
+				self.env.Set(name, val)
+				.Ok(val)
+			}
+			.None => {
+				match expr.Eval(trimmed, self.env) {
+					.Ok(v) => .Ok(v)
+					.Err(e) => .Err(ReplError.New(.Eval, e.ToString()))
+				}
+			}
+		}
+	}
+
+	fun HandleMeta(var self, line: String) -> TurnResult {
+		var cmd = line
+		var arg = ""
+		var i: I64 = 0
+		for i < line.Len() {
+			let b = line.ByteAt(i)
+			if b == b' ' || b == b'\t' {
+				cmd = line.Slice(0, i)
+				arg = line.Slice(i + 1, line.Len()).Trim()
+				break
+			}
+			i += 1
+		}
+		if cmd == ":quit" || cmd == ":q" {
+			return TurnResult{ quit: true }
+		}
+		if cmd == ":help" || cmd == ":h" {
+			return TurnResult{ output: HelpText() }
+		}
+		if cmd == ":reset" {
+			let fresh: expr.Env = [:]
+			self.env = fresh
+			self.pending = ""
+			self.linDefs = []
+			return TurnResult{ output: "environment reset" }
+		}
+		if cmd == ":vars" {
+			if self.env.Len() == 0 {
+				return TurnResult{ output: "(no variables bound)" }
+			}
+			let keys = self.env.Keys()
+			keys.Sort()
+			let sb = StringBuilder.WithCapacity(keys.Len() * 24)
+			var k: I64 = 0
+			for k < keys.Len() {
+				let name = keys[k]
+				match self.env.Get(name) {
+					.Some(v) => {
+						if k > 0 {
+							sb.AppendByte(b'\n')
+						}
+						sb.Append(name)
+						sb.Append(": ")
+						sb.Append(ValueTypeName(v))
+						sb.Append(" = ")
+						sb.Append(v.ToString())
+					}
+					.None => {}
+				}
+				k += 1
+			}
+			return TurnResult{ output: sb.Build() }
+		}
+		if cmd == ":history" {
+			let items = self.history.All()
+			if items.Len() == 0 {
+				return TurnResult{ output: "(empty history)" }
+			}
+			let sb = StringBuilder.WithCapacity(items.Len() * 24)
+			var k: I64 = 0
+			for k < items.Len() {
+				if k > 0 {
+					sb.AppendByte(b'\n')
+				}
+				sb.AppendI64(k + 1)
+				sb.Append(": ")
+				sb.Append(items[k])
+				k += 1
+			}
+			return TurnResult{ output: sb.Build() }
+		}
+		if cmd == ":type" {
+			if arg.Len() == 0 {
+				return TurnResult{
+					errText: FormatErrorText(":type requires an expression", self.opts.noColor)
+				}
+			}
+			match expr.Eval(arg, self.env) {
+				.Ok(v) => return TurnResult{ output: ValueTypeName(v) }
+				.Err(e) => return TurnResult{ errText: FormatErrorText(e.ToString(), self.opts.noColor) }
+			}
+		}
+		if cmd == ":time" {
+			if arg.Len() == 0 {
+				return TurnResult{
+					errText: FormatErrorText(":time requires an expression", self.opts.noColor)
+				}
+			}
+			let t0 = MonotonicNowNanos()
+			match self.EvalExpr(arg) {
+				.Ok(v) => {
+					let t1 = MonotonicNowNanos()
+					let us = if t1 >= t0 { (t1 - t0) / 1000 } else { 0 }
+					return TurnResult{ output: v.ToString() + " (" + us.ToString() + " us)" }
+				}
+				.Err(e) => return TurnResult{ errText: FormatErrorText(e.ToString(), self.opts.noColor) }
+			}
+		}
+		if cmd == ":load" {
+			let content = match ReadLoadScript(arg) {
+				.Ok(s) => s
+				.Err(e) => return TurnResult{ errText: FormatErrorText(e.ToString(), self.opts.noColor) }
+			}
+			let outSb = StringBuilder.New()
+			var start: I64 = 0
+			var j: I64 = 0
+			let n = content.Len()
+			for j <= n {
+				if j == n || content.ByteAt(j) == b'\n' {
+					let rawLine = content.Slice(start, j).Trim()
+					if rawLine.Len() > 0 && !rawLine.StartsWith("#") && !rawLine.StartsWith("//") {
+						let res = self.Step(rawLine)
+						if res.errText.Len() > 0 {
+							return TurnResult{ output: outSb.Build(); errText: res.errText }
+						}
+						if res.output.Len() > 0 {
+							if outSb.Len() > 0 {
+								outSb.AppendByte(b'\n')
+							}
+							outSb.Append(res.output)
+						}
+						if res.quit {
+							return TurnResult{ quit: true; output: outSb.Build() }
+						}
+					}
+					start = j + 1
+				}
+				j += 1
+			}
+			return TurnResult{ output: outSb.Build() }
+		}
+		if cmd == ":lin" {
+			if arg.Len() == 0 {
+				return TurnResult{
+					errText: FormatErrorText(":lin requires code snippet", self.opts.noColor)
+				}
+			}
+			let res = match RunLinSnippet(self.opts.linBinary, self.linDefs, arg, self.opts.linTimeoutMs) {
+				.Ok(r) => r
+				.Err(e) => return TurnResult{ errText: FormatErrorText(e.ToString(), self.opts.noColor) }
+			}
+			if res.exitCode != 0 {
+				let msg = if res.stderr.Len() > 0 {
+					res.stderr
+				} else {
+					"exit code " + res.exitCode.ToString()
+				}
+				return TurnResult{ output: res.stdout; errText: FormatErrorText(msg, self.opts.noColor) }
+			}
+			return TurnResult{ output: res.stdout }
+		}
+		TurnResult{
+			errText: FormatErrorText("unknown command '" + cmd + "' (try :help)", self.opts.noColor)
+		}
+	}
+
+	/// Feeds one input line into the session, handling continuation blocks, meta commands, and errors.
+	pub fun Step(var self, rawLine: String) -> TurnResult {
+		let trimmed = rawLine.Trim()
+		if self.pending.Len() == 0 {
+			if trimmed.Len() == 0 {
+				return TurnResult{}
+			}
+			if trimmed.StartsWith(":") {
+				self.history.Push(trimmed)
+				return self.HandleMeta(trimmed)
+			}
+		}
+
+		let combined = if self.pending.Len() > 0 {
+			self.pending + "\n" + rawLine
+		} else {
+			rawLine
+		}
+		match CheckInputComplete(combined) {
+			.Incomplete => {
+				self.pending = combined
+				TurnResult{ continuing: true }
+			}
+			.Error(msg) => {
+				self.pending = ""
+				self.history.Push(combined)
+				TurnResult{ errText: FormatErrorText(msg, self.opts.noColor) }
+			}
+			.Complete => {
+				self.pending = ""
+				self.history.Push(combined)
+				match self.EvalExpr(combined) {
+					.Ok(v) => TurnResult{ output: v.ToString() }
+					.Err(e) => TurnResult{ errText: FormatErrorText(e.ToString(), self.opts.noColor) }
+				}
+			}
+		}
+	}
+
+	/// Runs the interactive read-eval-print loop over a pluggable `ReplIo`.
+	pub fun Run[Io](var self, var io: Io) where Io: ReplIo {
+		var running = true
+		for running {
+			let lineOpt = io.ReadLine(self.CurrentPrompt())
+			match lineOpt {
+				.None => {
+					running = false
+				}
+				.Some(line) => {
+					let res = self.Step(line)
+					if res.output.Len() > 0 {
+						io.WriteOut(res.output)
+					}
+					if res.errText.Len() > 0 {
+						io.WriteErr(res.errText)
+					}
+					if res.quit {
+						running = false
+					}
+				}
+			}
+		}
+	}
+}

@@ -1,0 +1,91 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestEndToEndMockReplSession(t: ^testing.Test) {
+	let inputs = [
+		"let x = 21", "x * 2", "(10 +", " 5) * 2", ":vars", ":type x + 1", "1 / 0", "x + 1",
+		":time 2 + 3 * 4", ":history", ":unknown", ":reset", ":vars", ":quit", "999",
+	]
+	var mock = MockReplIo.New(inputs)
+	var session = ReplSession.New(ReplOptions{ noColor: true })
+	session.Run(var mock)
+
+	let outs = mock.Outputs()
+	let errs = mock.Errors()
+	let prompts = mock.Prompts()
+
+	t.Equal(outs[0], "21")
+	t.Equal(outs[1], "42")
+	t.Equal(outs[2], "30")
+	t.Assert(outs[3].Contains("x: Int = 21"), ":vars should list x")
+	t.Equal(outs[4], "Int")
+	// Error on `1 / 0` must NOT corrupt existing binding `x`.
+	t.Equal(outs[5], "22")
+	t.Assert(outs[6].StartsWith("14 ("), ":time output should start with value")
+	t.Assert(outs[7].Contains("let x = 21"), ":history should include prior commands")
+	t.Equal(outs[8], "environment reset")
+	t.Equal(outs[9], "(no variables bound)")
+
+	t.Assert(errs.Len() == 2, "expected 2 errors (div0 + unknown cmd)")
+	t.Assert(prompts[3] == "... ", "multi-line continuation prompt must activate")
+	t.Equal(session.VarCount(), 0)
+}
+
+@Test
+fun TestBalanceHistoryAndAdversarialInputs(t: ^testing.Test) {
+	match CheckInputComplete(#"(1 + [2, {3: "a"}])"#) {
+		.Complete => {}
+		_ => t.Fail("expected balanced input to be Complete")
+	}
+	match CheckInputComplete("let s = \"unclosed") {
+		.Incomplete => {}
+		_ => t.Fail("expected unclosed string to be Incomplete")
+	}
+	match CheckInputComplete("(1 + 2] ") {
+		.Error(_) => {}
+		_ => t.Fail("expected mismatched closing delimiter error")
+	}
+	match CheckInputComplete(")") {
+		.Error(_) => {}
+		_ => t.Fail("expected unmatched closing paren error")
+	}
+	// Comments should ignore unbalanced parens inside them.
+	match CheckInputComplete("1 + 2 // (ignored") {
+		.Complete => {}
+		_ => t.Fail("comment paren must be ignored")
+	}
+
+	// History deduplication, navigation, and reverse search.
+	var h = History.New(3)
+	h.Push("a")
+	h.Push("a")
+	h.Push("b")
+	h.Push("c")
+	t.Equal(h.Len(), 3)
+	h.Push("d")
+	t.Equal(h.Len(), 3)
+	t.Equal(h.SearchReverse("b") ?? "", "b")
+	t.Equal(h.Prev() ?? "", "d")
+	t.Equal(h.Prev() ?? "", "c")
+	t.Equal(h.Next() ?? "", "d")
+
+	// Path traversal rejected in :load.
+	match ValidateLoadPath("../etc/passwd") {
+		.Ok(_) => t.Fail("expected traversal rejection")
+		.Err(e) => t.Equal(e.kind, ReplErrorKind.Io)
+	}
+	match ValidateLoadPath("") {
+		.Ok(_) => t.Fail("expected empty path rejection")
+		.Err(e) => t.Equal(e.kind, ReplErrorKind.Io)
+	}
+
+	// Error recovery on malformed input leaves environment intact.
+	var s = ReplSession.New(ReplOptions{ noColor: true })
+	_ = s.Step("let safe = 100")
+	let bad = s.Step("))")
+	t.Assert(bad.errText.Len() > 0, "expected syntax error")
+	let ok = s.Step("safe + 23")
+	t.Equal(ok.output, "123")
+}

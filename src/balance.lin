@@ -1,0 +1,82 @@
+//! Multi-line bracket/quote balance checker for interactive REPL continuation prompts.
+
+const MAX_BALANCE_DEPTH: I64 = 128
+
+/// Completion status returned by `CheckInputComplete`.
+pub enum InputStatus {
+	Complete
+	Incomplete
+	Error(String)
+}
+
+/// Checks whether `src` has balanced `()`, `[]`, `{}`, and closed string literals.
+/// Comments starting with `#` or `//` run to end-of-line and are ignored for balancing.
+pub fun CheckInputComplete(src: String) -> InputStatus {
+	let n = src.Len()
+	var stack: Array[U8, 128] = Array.Zero()
+	var depth: I64 = 0
+	var quote: U8 = 0u8
+	var escaped = false
+	var i: I64 = 0
+
+	for i < n {
+		let b = src.ByteAt(i)
+		if quote != 0u8 {
+			if escaped {
+				escaped = false
+			} else if b == b'\\' {
+				escaped = true
+			} else if b == quote {
+				quote = 0u8
+			}
+			i += 1
+			continue
+		}
+		if b == b'#' {
+			for i < n && src.ByteAt(i) != b'\n' {
+				i += 1
+			}
+			continue
+		}
+		if b == b'/' && n - i >= 2 && src.ByteAt(i + 1) == b'/' {
+			i += 2
+			for i < n && src.ByteAt(i) != b'\n' {
+				i += 1
+			}
+			continue
+		}
+		if b == b'"' || b == b'\'' {
+			quote = b
+			i += 1
+			continue
+		}
+		if b == b'(' || b == b'[' || b == b'{' {
+			if depth >= MAX_BALANCE_DEPTH {
+				return InputStatus.Error("nesting depth exceeds maximum (128)")
+			}
+			stack[depth] = b
+			depth += 1
+			i += 1
+			continue
+		}
+		if b == b')' || b == b']' || b == b'}' {
+			if depth == 0 {
+				return InputStatus.Error("unmatched closing delimiter")
+			}
+			let open = stack[depth - 1]
+			let ok = (open == b'(' && b == b')') || (open == b'[' && b == b']') || (open == b'{' && b == b'}')
+			if !ok {
+				return InputStatus.Error("mismatched closing delimiter")
+			}
+			depth -= 1
+			i += 1
+			continue
+		}
+		i += 1
+	}
+
+	if quote != 0u8 || depth > 0 {
+		return InputStatus.Incomplete
+	}
+	InputStatus.Complete
+}

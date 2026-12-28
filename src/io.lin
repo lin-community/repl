@@ -1,0 +1,73 @@
+//! Pluggable headless `ReplIo` trait and in-memory `MockReplIo` for end-to-end testing.
+
+/// Pluggable line-oriented IO interface for embedding `repl` in terminals, editors, or tests.
+pub trait ReplIo {
+	fun ReadLine(var self, prompt: String) -> ?String
+	fun WriteOut(var self, text: String)
+	fun WriteErr(var self, text: String)
+}
+
+struct MockIoState {
+	inputs: List[String]
+	pos: I64
+	prompts: List[String]
+	outputs: List[String]
+	errors: List[String]
+}
+
+/// In-memory scripted IO driver for deterministic headless REPL session testing.
+pub struct MockReplIo {
+	state: ^MockIoState
+}
+
+def MockReplIo {
+	pub fun New(inputs: List[String]) -> MockReplIo {
+		let copy = List[String].WithCapacity(inputs.Len())
+		var i: I64 = 0
+		for i < inputs.Len() {
+			copy.Push(inputs[i])
+			i += 1
+		}
+		MockReplIo{
+			state: box MockIoState{
+				inputs: copy
+				pos: 0
+				prompts: []
+				outputs: []
+				errors: []
+			}
+		}
+	}
+
+	pub fun Prompts(self) -> List[String] {
+		self.state.prompts
+	}
+
+	pub fun Outputs(self) -> List[String] {
+		self.state.outputs
+	}
+
+	pub fun Errors(self) -> List[String] {
+		self.state.errors
+	}
+}
+
+def MockReplIo: ReplIo {
+	pub fun ReadLine(var self, prompt: String) -> ?String {
+		self.state.prompts.Push(prompt)
+		if self.state.pos >= self.state.inputs.Len() {
+			return .None
+		}
+		let line = self.state.inputs[self.state.pos]
+		self.state.pos += 1
+		.Some(line)
+	}
+
+	pub fun WriteOut(var self, text: String) {
+		self.state.outputs.Push(text)
+	}
+
+	pub fun WriteErr(var self, text: String) {
+		self.state.errors.Push(text)
+	}
+}

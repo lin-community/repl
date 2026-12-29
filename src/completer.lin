@@ -1,0 +1,215 @@
+//! Tab completion engine for REPL meta-commands, registered symbols, and common-prefix expansion.
+
+/// Result of running Tab completion against a line buffer and cursor byte offset.
+pub struct CompletionResult {
+	pub line: String
+	pub cursor: I64
+	pub tokenStart: I64
+	pub replacement: String
+	pub matches: List[String]
+}
+
+const DEFAULT_META_COMMANDS: Slice[String] = [
+	":h", ":help", ":history", ":lin", ":load", ":q", ":quit", ":reset", ":time", ":type", ":vars",
+]
+
+fun IsCompIdentByte(b: U8) -> Bool {
+	(b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'_'
+}
+
+/// Computes the longest common ASCII/byte-safe UTF-8 prefix across `items`.
+pub fun LongestCommonPrefix(items: List[String]) -> String {
+	if items.Len() == 0 {
+		return ""
+	}
+	if items.Len() == 1 {
+		return items[0]
+	}
+	let first = items[0]
+	var maxLen = first.Len()
+	var i: I64 = 1
+	for i < items.Len() {
+		let cur = items[i]
+		let lim = if cur.Len() < maxLen {
+			cur.Len()
+		} else {
+			maxLen
+		}
+		var j: I64 = 0
+		for j < lim && first.ByteAt(j) == cur.ByteAt(j) {
+			j += 1
+		}
+		maxLen = j
+		i += 1
+	}
+	// Back up if ending inside a UTF-8 continuation byte (0b10xxxxxx).
+	for maxLen > 0 && (first.ByteAt(maxLen - 1) & 0xC0u8) == 0x80u8 {
+		maxLen -= 1
+	}
+	first.Slice(0, maxLen)
+}
+
+fun SortAndDedupe(items: List[String]) -> List[String] {
+	if items.Len() <= 1 {
+		return items
+	}
+	var s: I64 = 1
+	for s < items.Len() {
+		let cur = items[s]
+		var j = s - 1
+		for j >= 0 && items[j] > cur {
+			items[j + 1] = items[j]
+			j -= 1
+		}
+		items[j + 1] = cur
+		s += 1
+	}
+	let out = List[String].WithCapacity(items.Len())
+	var i: I64 = 0
+	for i < items.Len() {
+		if out.Len() == 0 || out[out.Len() - 1] != items[i] {
+			out.Push(items[i])
+		}
+		i += 1
+	}
+	out
+}
+
+/// Prefix-based Tab completer covering REPL meta-commands and registered symbols/variables.
+pub struct Completer {
+	metaCommands: List[String]
+	symbols: List[String]
+}
+
+def Completer {
+	pub fun New() -> Completer {
+		let cmds = List[String].WithCapacity(DEFAULT_META_COMMANDS.Len())
+		var i: I64 = 0
+		for i < DEFAULT_META_COMMANDS.Len() {
+			cmds.Push(DEFAULT_META_COMMANDS[i])
+			i += 1
+		}
+		Completer{ metaCommands: cmds; symbols: [] }
+	}
+
+	pub fun RegisterSymbol(var self, name: String) {
+		if name.Len() == 0 {
+			return
+		}
+		var i: I64 = 0
+		for i < self.symbols.Len() {
+			if self.symbols[i] == name {
+				return
+			}
+			i += 1
+		}
+		self.symbols.Push(name)
+	}
+
+	pub fun RegisterSymbols(var self, names: List[String]) {
+		var i: I64 = 0
+		for i < names.Len() {
+			self.RegisterSymbol(names[i])
+			i += 1
+		}
+	}
+
+	pub fun RemoveSymbol(var self, name: String) {
+		let next: List[String] = []
+		var i: I64 = 0
+		for i < self.symbols.Len() {
+			if self.symbols[i] != name {
+				next.Push(self.symbols[i])
+			}
+			i += 1
+		}
+		self.symbols = next
+	}
+
+	pub fun ClearSymbols(var self) {
+		self.symbols.Clear()
+	}
+
+	pub fun RegisterMetaCommand(var self, cmd: String) {
+		if !cmd.StartsWith(":") || cmd.Len() < 2 {
+			return
+		}
+		var i: I64 = 0
+		for i < self.metaCommands.Len() {
+			if self.metaCommands[i] == cmd {
+				return
+			}
+			i += 1
+		}
+		self.metaCommands.Push(cmd)
+	}
+
+	/// Computes completions for the token immediately before `cursor` in `line`,
+	/// expanding to the full match when unique or the longest common prefix otherwise.
+	pub fun Complete(self, line: String, cursor: I64) -> CompletionResult {
+		let cur = if cursor < 0 {
+			0
+		} else if cursor > line.Len() {
+			line.Len()
+		} else {
+			cursor
+		}
+		var start = cur
+		for start > 0 && IsCompIdentByte(line.ByteAt(start - 1)) {
+			start -= 1
+		}
+		let isMeta = start > 0 && line.ByteAt(start - 1) == b':' && (start - 1 == 0 || line.ByteAt(start - 2) == b' ')
+		if isMeta {
+			start -= 1
+		}
+		let prefix = line.Slice(start, cur)
+		let candidates: List[String] = []
+		if isMeta {
+			var i: I64 = 0
+			for i < self.metaCommands.Len() {
+				if self.metaCommands[i].StartsWith(prefix) {
+					candidates.Push(self.metaCommands[i])
+				}
+				i += 1
+			}
+		} else {
+			var i: I64 = 0
+			for i < self.symbols.Len() {
+				if self.symbols[i].StartsWith(prefix) {
+					candidates.Push(self.symbols[i])
+				}
+				i += 1
+			}
+		}
+		let sorted = SortAndDedupe(candidates)
+		if sorted.Len() == 0 {
+			return CompletionResult{
+				line: line
+				cursor: cur
+				tokenStart: start
+				replacement: prefix
+				matches: []
+			}
+		}
+		let replacement = if sorted.Len() == 1 {
+			sorted[0]
+		} else {
+			let lcp = LongestCommonPrefix(sorted)
+			if lcp.Len() > prefix.Len() {
+				lcp
+			} else {
+				prefix
+			}
+		}
+		let before = line.Slice(0, start)
+		let after = line.Slice(cur, line.Len())
+		let newLine = before + replacement + after
+		CompletionResult{
+			line: newLine
+			cursor: start + replacement.Len()
+			tokenStart: start
+			replacement: replacement
+			matches: sorted
+		}
+	}
+}

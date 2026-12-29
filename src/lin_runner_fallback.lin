@@ -35,6 +35,13 @@ pub fun RunLinSnippet(linBin: String, defs: List[String], snippet: String, timeo
 	.Err(ReplError.New(.Unavailable, ":lin execution is unavailable on this target"))
 }
 
+pub fun RunLinSource(linBin: String, mainSource: String, timeoutMs: I64) -> LinRunResult ! ReplError {
+	_ = linBin
+	_ = mainSource
+	_ = timeoutMs
+	.Err(ReplError.New(.Unavailable, ":lin execution is unavailable on this target"))
+}
+
 pub fun MonotonicNowNanos() -> I64 {
 	0
 }

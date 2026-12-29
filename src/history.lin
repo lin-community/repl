@@ -72,17 +72,30 @@ def History {
 
 	/// Searches backward for the most recent entry containing `query`.
 	pub fun SearchReverse(self, query: String) -> ?String {
+		match self.SearchReverseFrom(query, self.entries.Len() - 1) {
+			.Some(hit) => .Some(hit.1)
+			.None => .None
+		}
+	}
+
+	/// Searches backward starting at `startIndex` (inclusive) for an entry containing `query`.
+	/// Returns `(index, entry)` so repeated Ctrl-R presses can step to older matches.
+	pub fun SearchReverseFrom(self, query: String, startIndex: I64) -> ?struct(I64, String) {
+		if self.entries.Len() == 0 || startIndex < 0 {
+			return .None
+		}
+		var i = if startIndex < self.entries.Len() {
+			startIndex
+		} else {
+			self.entries.Len() - 1
+		}
 		let q = query.Trim()
 		if q.Len() == 0 {
-			if self.entries.Len() == 0 {
-				return .None
-			}
-			return .Some(self.entries[self.entries.Len() - 1])
+			return .Some(.(i, self.entries[i]))
 		}
-		var i = self.entries.Len() - 1
 		for i >= 0 {
 			if self.entries[i].Contains(q) {
-				return .Some(self.entries[i])
+				return .Some(.(i, self.entries[i]))
 			}
 			i -= 1
 		}

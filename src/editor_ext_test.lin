@@ -1,0 +1,183 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestLineEditorCursorAndKillOps(t: ^testing.Test) {
+	var ed = LineEditor.New()
+	var hist = History.New(16)
+	let comp = Completer.New()
+
+	// Type "hello world", move Left 5, insert "lin ".
+	_ = ed.HandleKey(.Text("hello world"), var hist, comp)
+	var i: I64 = 0
+	for i < 5 {
+		_ = ed.HandleKey(.Left, var hist, comp)
+		i += 1
+	}
+	_ = ed.HandleKey(.Text("lin "), var hist, comp)
+	t.Assert(ed.Buffer() == "hello lin world", "mid-line insert")
+	t.Assert(ed.Cursor() == 10, "cursor after insert")
+
+	// Home + Delete removes 'h'.
+	_ = ed.HandleKey(.Home, var hist, comp)
+	_ = ed.HandleKey(.Delete, var hist, comp)
+	t.Assert(ed.Buffer() == "ello lin world", "Home + Delete")
+
+	// End + Backspace removes 'd'.
+	_ = ed.HandleKey(.End, var hist, comp)
+	_ = ed.HandleKey(.Backspace, var hist, comp)
+	t.Assert(ed.Buffer() == "ello lin worl", "End + Backspace")
+
+	// Ctrl-W deletes previous word "worl".
+	_ = ed.HandleKey(.CtrlW, var hist, comp)
+	t.Assert(ed.Buffer() == "ello lin ", "Ctrl-W buffer")
+	t.Assert(ed.KillBuffer() == "worl", "Ctrl-W killbuf")
+
+	// Ctrl-U deletes from cursor (start after moving Left 4).
+	_ = ed.HandleKey(.Left, var hist, comp)
+	_ = ed.HandleKey(.Left, var hist, comp)
+	_ = ed.HandleKey(.Left, var hist, comp)
+	_ = ed.HandleKey(.Left, var hist, comp)
+	_ = ed.HandleKey(.CtrlU, var hist, comp)
+	t.Assert(ed.Buffer() == "lin ", "Ctrl-U buffer")
+	t.Assert(ed.KillBuffer() == "ello ", "Ctrl-U killbuf")
+
+	// Ctrl-K deletes to end.
+	_ = ed.HandleKey(.Home, var hist, comp)
+	_ = ed.HandleKey(.Right, var hist, comp)
+	_ = ed.HandleKey(.CtrlK, var hist, comp)
+	t.Assert(ed.Buffer() == "l", "Ctrl-K buffer")
+	t.Assert(ed.KillBuffer() == "in ", "Ctrl-K killbuf")
+
+	// Enter submits and resets; Ctrl-D on empty returns Eof.
+	match ed.HandleKey(.Enter, var hist, comp) {
+		.Submit(s) => t.Assert(s == "l", "Enter submits line")
+		_ => t.Fail("expected Submit")
+	}
+	t.Assert(ed.Buffer() == "", "buffer cleared after Enter")
+	match ed.HandleKey(.CtrlD, var hist, comp) {
+		.Eof => {}
+		_ => t.Fail("expected Eof on empty Ctrl-D")
+	}
+}
+
+@Test
+fun TestLineEditorHistoryAndCtrlRAndEscapeDecode(t: ^testing.Test) {
+	var ed = LineEditor.New()
+	var hist = History.New(16)
+	hist.Push("let alpha = 1")
+	hist.Push("let beta = 2")
+	hist.Push("let alpha = 3")
+	let comp = Completer.New()
+
+	// Draft preservation across Up/Down.
+	_ = ed.HandleKey(.Text("draft"), var hist, comp)
+	_ = ed.HandleKey(.Up, var hist, comp)
+	t.Assert(ed.Buffer() == "let alpha = 3", "Up 1")
+	_ = ed.HandleKey(.Up, var hist, comp)
+	t.Assert(ed.Buffer() == "let beta = 2", "Up 2")
+	_ = ed.HandleKey(.Down, var hist, comp)
+	t.Assert(ed.Buffer() == "let alpha = 3", "Down 1")
+	_ = ed.HandleKey(.Down, var hist, comp)
+	t.Assert(ed.Buffer() == "draft", "Down restores draft")
+
+	// Ctrl-R incremental reverse search + repeated Ctrl-R for older match + Escape cancel.
+	_ = ed.HandleKey(.CtrlR, var hist, comp)
+	t.Assert(ed.IsSearching(), "search mode active")
+	_ = ed.HandleKey(.Text("alpha"), var hist, comp)
+	t.Assert(ed.Buffer() == "let alpha = 3", "Ctrl-R newest alpha match")
+	t.Assert(ed.RenderPrompt("lin> ").Contains("alpha"), "reverse-i-search prompt shows query")
+	_ = ed.HandleKey(.CtrlR, var hist, comp)
+	t.Assert(ed.Buffer() == "let alpha = 1", "second Ctrl-R finds older alpha match")
+	_ = ed.HandleKey(.Escape, var hist, comp)
+	t.Assert(!ed.IsSearching(), "Escape exits search mode")
+	t.Assert(ed.Buffer() == "draft", "Escape restores original buffer")
+
+	// ANSI key decoding.
+	let seq = DecodeKeyBytes(b"\x1b[A\x1b[D\x1b[3~\x17\x0b\x15\x12")
+	t.Assert(seq.Len() == 7, "7 decoded key events")
+}
+
+@Test
+fun TestCompleterMetaSymbolsAndCommonPrefix(t: ^testing.Test) {
+	var comp = Completer.New()
+	comp.RegisterSymbols(["userCount", "userName", "userNotify", "total"])
+
+	// Meta-command unique match.
+	let m1 = comp.Complete(":his", 4)
+	t.Assert(m1.line == ":history", "meta unique completion")
+	t.Assert(m1.matches.Len() == 1, "1 meta match")
+
+	// Meta-command multiple match common prefix (:hi/:he -> :h).
+	let m2 = comp.Complete(":h", 2)
+	t.Assert(m2.line == ":h", "meta multi stays at lcp")
+	t.Assert(m2.matches.Len() == 3, ":h, :help, :history")
+
+	// Symbol common prefix expansion ("userN" -> matches userName, userNotify -> lcp "userN", "u" -> "user").
+	let s1 = comp.Complete("let x = u", 9)
+	t.Assert(s1.line == "let x = user", "common prefix expanded to 'user'")
+	t.Assert(s1.cursor == 12, "cursor updated to end of replacement")
+	t.Assert(s1.matches.Len() == 3, "3 user* matches")
+
+	// Single symbol completion inside expression.
+	let s2 = comp.Complete("userC + 1", 5)
+	t.Assert(s2.line == "userCount + 1", "unique symbol expanded mid-line")
+
+	// Integration with LineEditor Tab key.
+	var ed = LineEditor.New()
+	var hist = History.New(8)
+	_ = ed.HandleKey(.Text(":qu"), var hist, comp)
+	match ed.HandleKey(.Tab, var hist, comp) {
+		.Complete(matches) => {
+			t.Assert(matches.Len() == 1, "1 match for :qu")
+			t.Assert(ed.Buffer() == ":quit", "Tab updated buffer to :quit")
+		}
+		_ => t.Fail("expected Complete action")
+	}
+}
+
+@Test
+fun TestLinPreamblePersistenceAndRollback(t: ^testing.Test) {
+	var pre = LinPreamble.New()
+
+	// 1. Function declaration becomes top-level def.
+	let s1 = "fun double(x: I64) -> I64 { x * 2 }"
+	let src1 = pre.BuildSource(s1)
+	t.Assert(src1.Contains("fun double(x: I64) -> I64 { x * 2 }"), "fun emitted")
+	t.Assert(src1.Contains("fun main()"), "main emitted")
+	pre.Commit(s1)
+
+	// 2. Struct + import + let binding all persist cleanly.
+	let s2 = """
+		import std.strings
+		struct Pair { a: I64; b: I64 }
+		let p = Pair{ a: 1; b: 2 }
+		"""
+	pre.Commit(s2)
+	// Duplicate import is deduplicated.
+	pre.Commit("import std.strings")
+	t.Assert(pre.imports.Len() == 1, "import deduplicated")
+
+	// 3. Subsequent one-shot expression sees prior import, fun, struct, and let binding!
+	let src3 = pre.BuildSource("println(double(p.a + p.b))")
+	t.Assert(src3.Contains("import std.strings"), "persisted import")
+	t.Assert(src3.Contains("fun double("), "persisted fun")
+	t.Assert(src3.Contains("struct Pair"), "persisted struct")
+	t.Assert(src3.Contains("let p = Pair{ a: 1; b: 2 }"), "persisted let binding")
+	t.Assert(src3.Contains("println(double(p.a + p.b))"), "current statement")
+	// Commit one-shot statement does NOT retain println in future turns!
+	pre.Commit("println(double(p.a + p.b))")
+	let src4 = pre.BuildSource("println(42)")
+	t.Assert(!src4.Contains("println(double"), "one-shot stmt not persisted")
+	t.Assert(src4.Contains("let p = Pair"), "binding still persisted")
+
+	// 4. ReplSession exposes BuildCompleter with bound expr vars + :lin symbols & Clear on :reset.
+	var sess = ReplSession.Default()
+	_ = sess.Step("let myExprVar = 7")
+	let compRes = sess.CompleteLine("myE", 3)
+	t.Assert(compRes.line == "myExprVar", "session completes expr var")
+	_ = sess.Step(":reset")
+	let compAfter = sess.CompleteLine("myE", 3)
+	t.Assert(compAfter.matches.Len() == 0, ":reset clears completer vars")
+}

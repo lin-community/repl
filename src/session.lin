@@ -22,13 +22,13 @@ pub struct ReplOptions {
 	pub linTimeoutMs: I64 = 15000
 }
 
-/// Stateful dual-mode REPL session preserving bindings and history across errors.
+/// Stateful dual-mode REPL session preserving bindings, `:lin` preamble, and history across errors.
 pub struct ReplSession {
 	pub opts: ReplOptions
 	env: expr.Env
 	history: History
 	pending: String
-	linDefs: List[String]
+	linPreamble: LinPreamble
 }
 
 fun ValueTypeName(v: expr.ExprValue) -> String {
@@ -111,7 +111,7 @@ def ReplSession {
 			env: e
 			history: History.New(opts.maxHistory)
 			pending: ""
-			linDefs: []
+			linPreamble: LinPreamble.New()
 		}
 	}
 
@@ -134,6 +134,30 @@ def ReplSession {
 
 	pub fun VarCount(self) -> I64 {
 		self.env.Len()
+	}
+
+	pub fun LinPreamble(self) -> LinPreamble {
+		self.linPreamble
+	}
+
+	/// Builds the complete `main.lin` source that `:lin <snippet>` would execute next.
+	pub fun BuildNextLinSource(self, snippet: String) -> String {
+		self.linPreamble.BuildSource(snippet)
+	}
+
+	/// Builds a `Completer` populated with built-in meta-commands, bound `expr` variables,
+	/// and accumulated `:lin` declared names.
+	pub fun BuildCompleter(self) -> Completer {
+		var c = Completer.New()
+		let keys = self.env.Keys()
+		c.RegisterSymbols(keys)
+		c.RegisterSymbols(self.linPreamble.declaredNames)
+		c
+	}
+
+	/// Runs Tab completion for `line` at byte offset `cursor` against this session's symbols.
+	pub fun CompleteLine(self, line: String, cursor: I64) -> CompletionResult {
+		self.BuildCompleter().Complete(line, cursor)
 	}
 
 	pub fun EvalExpr(var self, code: String) -> expr.ExprValue ! ReplError {
@@ -187,7 +211,7 @@ def ReplSession {
 			let fresh: expr.Env = [:]
 			self.env = fresh
 			self.pending = ""
-			self.linDefs = []
+			self.linPreamble.Clear()
 			return TurnResult{ output: "environment reset" }
 		}
 		if cmd == ":vars" {
@@ -301,7 +325,8 @@ def ReplSession {
 					errText: FormatErrorText(":lin requires code snippet", self.opts.noColor)
 				}
 			}
-			let res = match RunLinSnippet(self.opts.linBinary, self.linDefs, arg, self.opts.linTimeoutMs) {
+			let src = self.linPreamble.BuildSource(arg)
+			let res = match RunLinSource(self.opts.linBinary, src, self.opts.linTimeoutMs) {
 				.Ok(r) => r
 				.Err(e) => return TurnResult{ errText: FormatErrorText(e.ToString(), self.opts.noColor) }
 			}
@@ -313,6 +338,8 @@ def ReplSession {
 				}
 				return TurnResult{ output: res.stdout; errText: FormatErrorText(msg, self.opts.noColor) }
 			}
+			// Only commit persistent declarations after successful compilation & execution.
+			self.linPreamble.Commit(arg)
 			return TurnResult{ output: res.stdout }
 		}
 		TurnResult{

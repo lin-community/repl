@@ -1,0 +1,304 @@
+//! Persistent `:lin` session preamble accumulator retaining `import`, `fun`, `struct`, `enum`,
+//! `trait`, `def`, `const`, and `let`/`var` bindings across `:lin` evaluations.
+
+import std.strings
+
+/// Classified chunks extracted from a single `:lin` snippet.
+pub struct ClassifiedSnippet {
+	pub imports: List[String]
+	pub topDefs: List[String]
+	pub bindings: List[String]
+	pub stmts: List[String]
+}
+
+/// Accumulated preamble state emitted before/inside `fun main()` for subsequent `:lin` runs.
+pub struct LinPreamble {
+	pub imports: List[String]
+	pub topDefs: List[String]
+	pub bindings: List[String]
+	pub declaredNames: List[String]
+}
+
+fun SplitTopLevelStatements(src: String) -> List[String] {
+	let out: List[String] = []
+	let n = src.Len()
+	var start: I64 = 0
+	var paren: I64 = 0
+	var brace: I64 = 0
+	var bracket: I64 = 0
+	var inStr = false
+	var inChar = false
+	var escaped = false
+	var i: I64 = 0
+
+	for i < n {
+		let b = src.ByteAt(i)
+		if escaped {
+			escaped = false
+			i += 1
+			continue
+		}
+		if inStr {
+			if b == b'\\' {
+				escaped = true
+			} else if b == b'"' {
+				inStr = false
+			}
+			i += 1
+			continue
+		}
+		if inChar {
+			if b == b'\\' {
+				escaped = true
+			} else if b == b'\'' {
+				inChar = false
+			}
+			i += 1
+			continue
+		}
+		if b == b'"' {
+			inStr = true
+		} else if b == b'\'' {
+			inChar = true
+		} else if b == b'(' {
+			paren += 1
+		} else if b == b')' && paren > 0 {
+			paren -= 1
+		} else if b == b'{' {
+			brace += 1
+		} else if b == b'}' && brace > 0 {
+			brace -= 1
+		} else if b == b'[' {
+			bracket += 1
+		} else if b == b']' && bracket > 0 {
+			bracket -= 1
+		} else if paren == 0 && brace == 0 && bracket == 0 && (b == b';' || b == b'\n') {
+			let part = src.Slice(start, i).Trim()
+			if part.Len() > 0 {
+				out.Push(part)
+			}
+			start = i + 1
+		}
+		i += 1
+	}
+	if start < n {
+		let tail = src.Slice(start, n).Trim()
+		if tail.Len() > 0 {
+			out.Push(tail)
+		}
+	}
+	out
+}
+
+fun StripPubPrefix(stmt: String) -> String {
+	if stmt.StartsWith("pub ") {
+		return stmt.Slice(4, stmt.Len()).Trim()
+	}
+	stmt
+}
+
+fun ExtractDeclNameAfterKeyword(stmt: String, kwLen: I64) -> String {
+	let s = stmt.Slice(kwLen, stmt.Len()).Trim()
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'_'
+		if !ok {
+			break
+		}
+		i += 1
+	}
+	if i > 0 { s.Slice(0, i) } else { "" }
+}
+
+fun IsTopLevelDecl(stmt: String) -> Bool {
+	let s = StripPubPrefix(stmt)
+	s.StartsWith("fun ") || s.StartsWith("struct ") || s.StartsWith("enum ") ||
+		s.StartsWith("trait ") || s.StartsWith("def ") || s.StartsWith("const ")
+}
+
+fun IsMainBindingDecl(stmt: String) -> Bool {
+	if stmt.StartsWith("let ") || stmt.StartsWith("let\t") || stmt.StartsWith("var ") || stmt.StartsWith("var\t") {
+		// Reject `let _ = ...` style discard statements.
+		let after = stmt.Slice(4, stmt.Len()).Trim()
+		if after.StartsWith("_ ") || after.StartsWith("_=") || after.StartsWith("_\t") {
+			return false
+		}
+		return true
+	}
+	false
+}
+
+/// Classifies statements in a `:lin` snippet into imports, top-level declarations,
+/// persistent `let`/`var` bindings, and one-shot body statements.
+pub fun ClassifyLinSnippet(snippet: String) -> ClassifiedSnippet {
+	let parts = SplitTopLevelStatements(snippet)
+	let imports: List[String] = []
+	let topDefs: List[String] = []
+	let bindings: List[String] = []
+	let stmts: List[String] = []
+	var i: I64 = 0
+	for i < parts.Len() {
+		let p = parts[i]
+		if p.StartsWith("import ") {
+			imports.Push(p)
+		} else if IsTopLevelDecl(p) {
+			topDefs.Push(p)
+		} else if IsMainBindingDecl(p) {
+			bindings.Push(p)
+		} else {
+			stmts.Push(p)
+		}
+		i += 1
+	}
+	ClassifiedSnippet{
+		imports: imports
+		topDefs: topDefs
+		bindings: bindings
+		stmts: stmts
+	}
+}
+
+fun ContainsString(list: List[String], target: String) -> Bool {
+	var i: I64 = 0
+	for i < list.Len() {
+		if list[i] == target {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+def LinPreamble {
+	pub fun New() -> LinPreamble {
+		LinPreamble{
+			imports: []
+			topDefs: []
+			bindings: []
+			declaredNames: []
+		}
+	}
+
+	pub fun Clear(var self) {
+		self.imports.Clear()
+		self.topDefs.Clear()
+		self.bindings.Clear()
+		self.declaredNames.Clear()
+	}
+
+	pub fun DefCount(self) -> I64 {
+		self.imports.Len() + self.topDefs.Len() + self.bindings.Len()
+	}
+
+	/// Renders the complete isolated `main.lin` source combining accumulated declarations
+	/// and the new `snippet`, without mutating `self` (commit only after exitCode == 0!).
+	pub fun BuildSource(self, snippet: String) -> String {
+		let cls = ClassifyLinSnippet(snippet)
+		let sb = StringBuilder.WithCapacity(256 + snippet.Len())
+
+		var i: I64 = 0
+		for i < self.imports.Len() {
+			sb.Append(self.imports[i])
+			sb.AppendByte(b'\n')
+			i += 1
+		}
+		i = 0
+		for i < cls.imports.Len() {
+			if !ContainsString(self.imports, cls.imports[i]) {
+				sb.Append(cls.imports[i])
+				sb.AppendByte(b'\n')
+			}
+			i += 1
+		}
+		if self.imports.Len() > 0 || cls.imports.Len() > 0 {
+			sb.AppendByte(b'\n')
+		}
+
+		i = 0
+		for i < self.topDefs.Len() {
+			sb.Append(self.topDefs[i])
+			sb.AppendByte(b'\n')
+			i += 1
+		}
+		i = 0
+		for i < cls.topDefs.Len() {
+			sb.Append(cls.topDefs[i])
+			sb.AppendByte(b'\n')
+			i += 1
+		}
+		if self.topDefs.Len() > 0 || cls.topDefs.Len() > 0 {
+			sb.AppendByte(b'\n')
+		}
+
+		sb.Append("fun main() {\n")
+		i = 0
+		for i < self.bindings.Len() {
+			sb.Append("\t")
+			sb.Append(self.bindings[i])
+			sb.AppendByte(b'\n')
+			i += 1
+		}
+		i = 0
+		for i < cls.bindings.Len() {
+			sb.Append("\t")
+			sb.Append(cls.bindings[i])
+			sb.AppendByte(b'\n')
+			i += 1
+		}
+		i = 0
+		for i < cls.stmts.Len() {
+			sb.Append("\t")
+			sb.Append(cls.stmts[i])
+			sb.AppendByte(b'\n')
+			i += 1
+		}
+		sb.Append("}\n")
+		sb.Build()
+	}
+
+	/// Commits persistent declarations (`import`, `fun`, `struct`, `enum`, `trait`, `def`,
+	/// `const`, `let`, `var`) from a successfully executed `snippet` into the session preamble.
+	pub fun Commit(var self, snippet: String) {
+		let cls = ClassifyLinSnippet(snippet)
+		var i: I64 = 0
+		for i < cls.imports.Len() {
+			if !ContainsString(self.imports, cls.imports[i]) {
+				self.imports.Push(cls.imports[i])
+			}
+			i += 1
+		}
+		i = 0
+		for i < cls.topDefs.Len() {
+			let d = cls.topDefs[i]
+			self.topDefs.Push(d)
+			let stripped = StripPubPrefix(d)
+			var name = ""
+			if stripped.StartsWith("fun ") {
+				name = ExtractDeclNameAfterKeyword(stripped, 4)
+			} else if stripped.StartsWith("struct ") {
+				name = ExtractDeclNameAfterKeyword(stripped, 7)
+			} else if stripped.StartsWith("enum ") {
+				name = ExtractDeclNameAfterKeyword(stripped, 5)
+			} else if stripped.StartsWith("trait ") {
+				name = ExtractDeclNameAfterKeyword(stripped, 6)
+			} else if stripped.StartsWith("const ") {
+				name = ExtractDeclNameAfterKeyword(stripped, 6)
+			}
+			if name.Len() > 0 && !ContainsString(self.declaredNames, name) {
+				self.declaredNames.Push(name)
+			}
+			i += 1
+		}
+		i = 0
+		for i < cls.bindings.Len() {
+			let b = cls.bindings[i]
+			self.bindings.Push(b)
+			let name = ExtractDeclNameAfterKeyword(b, 4)
+			if name.Len() > 0 && !ContainsString(self.declaredNames, name) {
+				self.declaredNames.Push(name)
+			}
+			i += 1
+		}
+	}
+}

@@ -226,6 +226,21 @@ pub fun RunCommandBounded(
 /// Builds a minimal isolated temp package combining accumulated `defs` and `snippet`,
 /// runs `linBin run` with `timeoutMs`, captures stdout/stderr concurrently, and always removes the temp dir.
 pub fun RunLinSnippet(linBin: String, defs: List[String], snippet: String, timeoutMs: I64) -> LinRunResult ! ReplError {
+	let sb = StringBuilder.WithCapacity(256 + snippet.Len())
+	var i: I64 = 0
+	for i < defs.Len() {
+		sb.Append(defs[i])
+		sb.AppendByte(b'\n')
+		i += 1
+	}
+	sb.Append("fun main() {\n")
+	sb.Append(snippet)
+	sb.Append("\n}\n")
+	RunLinSource(linBin, sb.Build(), timeoutMs)
+}
+
+/// Executes a prebuilt complete `main.lin` source string in an isolated temp package.
+pub fun RunLinSource(linBin: String, mainSource: String, timeoutMs: I64) -> LinRunResult ! ReplError {
 	let bin = if linBin.Trim().Len() > 0 {
 		linBin.Trim()
 	} else {
@@ -251,17 +266,7 @@ pub fun RunLinSnippet(linBin: String, defs: List[String], snippet: String, timeo
 		.Ok(_) => {}
 		.Err(e) => return .Err(ReplError.New(.Io, "failed to write temp lin.toml: " + e.ToString()))
 	}
-	let sb = StringBuilder.WithCapacity(256 + snippet.Len())
-	var i: I64 = 0
-	for i < defs.Len() {
-		sb.Append(defs[i])
-		sb.AppendByte(b'\n')
-		i += 1
-	}
-	sb.Append("fun main() {\n")
-	sb.Append(snippet)
-	sb.Append("\n}\n")
-	match fs.WriteText(srcDir + "/main.lin", sb.Build()) {
+	match fs.WriteText(srcDir + "/main.lin", mainSource) {
 		.Ok(_) => {}
 		.Err(e) => return .Err(ReplError.New(.Io, "failed to write temp main.lin: " + e.ToString()))
 	}

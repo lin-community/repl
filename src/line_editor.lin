@@ -1,0 +1,437 @@
+//! Sans-IO interactive line editor state machine with cursor editing, kill buffer,
+//! history navigation, Ctrl-R reverse incremental search, and Tab completion.
+
+/// Logical key event fed into `LineEditor.HandleKey`.
+pub enum KeyEvent {
+	Text(String)
+	Left
+	Right
+	Home
+	End
+	Backspace
+	Delete
+	CtrlW
+	CtrlK
+	CtrlU
+	CtrlR
+	Up
+	Down
+	Tab
+	Enter
+	Escape
+	CtrlC
+	CtrlD
+}
+
+/// Outcome emitted after applying a `KeyEvent` to `LineEditor`.
+pub enum EditAction {
+	Continue
+	Submit(String)
+	Complete(List[String])
+	Interrupt
+	Eof
+}
+
+/// Decodes raw terminal bytes (including ANSI arrow/Home/End/Delete escapes and Ctrl keys)
+/// into logical `KeyEvent` values.
+pub fun DecodeKeyBytes(bytes: Slice[U8]) -> List[KeyEvent] {
+	let out: List[KeyEvent] = []
+	let n = bytes.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = bytes[i]
+		if b == 0x1Bu8 {
+			if n - i >= 3 && bytes[i + 1] == b'[' {
+				let code = bytes[i + 2]
+				if code == b'D' {
+					out.Push(.Left)
+					i += 3
+					continue
+				}
+				if code == b'C' {
+					out.Push(.Right)
+					i += 3
+					continue
+				}
+				if code == b'A' {
+					out.Push(.Up)
+					i += 3
+					continue
+				}
+				if code == b'B' {
+					out.Push(.Down)
+					i += 3
+					continue
+				}
+				if code == b'H' {
+					out.Push(.Home)
+					i += 3
+					continue
+				}
+				if code == b'F' {
+					out.Push(.End)
+					i += 3
+					continue
+				}
+				if n - i >= 4 && code == b'3' && bytes[i + 3] == b'~' {
+					out.Push(.Delete)
+					i += 4
+					continue
+				}
+			}
+			out.Push(.Escape)
+			i += 1
+			continue
+		}
+		if b == 0x01u8 {
+			out.Push(.Home)
+		} else if b == 0x05u8 {
+			out.Push(.End)
+		} else if b == 0x03u8 {
+			out.Push(.CtrlC)
+		} else if b == 0x04u8 {
+			out.Push(.CtrlD)
+		} else if b == 0x0Bu8 {
+			out.Push(.CtrlK)
+		} else if b == 0x12u8 {
+			out.Push(.CtrlR)
+		} else if b == 0x15u8 {
+			out.Push(.CtrlU)
+		} else if b == 0x17u8 {
+			out.Push(.CtrlW)
+		} else if b == 0x7Fu8 || b == 0x08u8 {
+			out.Push(.Backspace)
+		} else if b == b'\t' {
+			out.Push(.Tab)
+		} else if b == b'\r' || b == b'\n' {
+			out.Push(.Enter)
+		} else if b >= 0x20u8 {
+			// Consume full UTF-8 sequence as one Text event.
+			var width: I64 = 1
+			if (b & 0xE0u8) == 0xC0u8 && n - i >= 2 {
+				width = 2
+			} else if (b & 0xF0u8) == 0xE0u8 && n - i >= 3 {
+				width = 3
+			} else if (b & 0xF8u8) == 0xF0u8 && n - i >= 4 {
+				width = 4
+			}
+			out.Push(.Text(String.FromBytes(bytes[i..i + width])))
+			i += width
+			continue
+		}
+		i += 1
+	}
+	out
+}
+
+fun IsWordSpace(b: U8) -> Bool {
+	b == b' ' || b == b'\t'
+}
+
+/// Sans-IO UTF-8-aware line editor state machine.
+pub struct LineEditor {
+	buf: String
+	cursor: I64
+	killBuf: String
+	draft: String
+	navigatingHistory: Bool
+	searchMode: Bool
+	searchQuery: String
+	searchSavedBuf: String
+	searchSavedCursor: I64
+	searchLastIdx: I64
+}
+
+def LineEditor {
+	pub fun New() -> LineEditor {
+		LineEditor{
+			buf: ""
+			cursor: 0
+			killBuf: ""
+			draft: ""
+			navigatingHistory: false
+			searchMode: false
+			searchQuery: ""
+			searchSavedBuf: ""
+			searchSavedCursor: 0
+			searchLastIdx: -1
+		}
+	}
+
+	pub fun Buffer(self) -> String {
+		self.buf
+	}
+
+	pub fun Cursor(self) -> I64 {
+		self.cursor
+	}
+
+	pub fun KillBuffer(self) -> String {
+		self.killBuf
+	}
+
+	pub fun IsSearching(self) -> Bool {
+		self.searchMode
+	}
+
+	pub fun SearchQuery(self) -> String {
+		self.searchQuery
+	}
+
+	/// Formats the prompt string, showing reverse-i-search prompt when in Ctrl-R mode.
+	pub fun RenderPrompt(self, basePrompt: String) -> String {
+		if self.searchMode {
+			"(reverse-i-search)`" + self.searchQuery + "': "
+		} else {
+			basePrompt
+		}
+	}
+
+	/// Clears buffer, cursor, and navigation/search states for a fresh input line.
+	pub fun Reset(var self) {
+		self.buf = ""
+		self.cursor = 0
+		self.draft = ""
+		self.navigatingHistory = false
+		self.searchMode = false
+		self.searchQuery = ""
+		self.searchSavedBuf = ""
+		self.searchSavedCursor = 0
+		self.searchLastIdx = -1
+	}
+
+	fun SetLine(var self, line: String) {
+		self.buf = line
+		self.cursor = line.Len()
+	}
+
+	fun PrevCharBoundary(self, pos: I64) -> I64 {
+		if pos <= 0 {
+			return 0
+		}
+		var p = pos - 1
+		for p > 0 && (self.buf.ByteAt(p) & 0xC0u8) == 0x80u8 {
+			p -= 1
+		}
+		p
+	}
+
+	fun NextCharBoundary(self, pos: I64) -> I64 {
+		let n = self.buf.Len()
+		if pos >= n {
+			return n
+		}
+		var p = pos + 1
+		for p < n && (self.buf.ByteAt(p) & 0xC0u8) == 0x80u8 {
+			p += 1
+		}
+		p
+	}
+
+	fun InsertText(var self, text: String) {
+		if text.Len() == 0 {
+			return
+		}
+		let before = self.buf.Slice(0, self.cursor)
+		let after = self.buf.Slice(self.cursor, self.buf.Len())
+		self.buf = before + text + after
+		self.cursor += text.Len()
+	}
+
+	fun ApplySearch(var self, history: History, startIdx: I64) {
+		match history.SearchReverseFrom(self.searchQuery, startIdx) {
+			.Some(hit) => {
+				self.searchLastIdx = hit.0
+				self.buf = hit.1
+				self.cursor = hit.1.Len()
+			}
+			.None => {
+				// Keep previous match or saved buffer when no older hit exists.
+				if startIdx >= history.Len() - 1 {
+					self.searchLastIdx = -1
+				}
+			}
+		}
+	}
+
+	/// Applies a single `KeyEvent` using `history` and `completer`.
+	pub fun HandleKey(var self, key: KeyEvent, var history: History, completer: Completer) -> EditAction {
+		if self.searchMode {
+			match key {
+				.Text(s) => {
+					self.searchQuery = self.searchQuery + s
+					self.ApplySearch(history, history.Len() - 1)
+					return .Continue
+				}
+				.Backspace => {
+					if self.searchQuery.Len() > 0 {
+						var p = self.searchQuery.Len() - 1
+						for p > 0 && (self.searchQuery.ByteAt(p) & 0xC0u8) == 0x80u8 {
+							p -= 1
+						}
+						self.searchQuery = self.searchQuery.Slice(0, p)
+						self.ApplySearch(history, history.Len() - 1)
+					}
+					return .Continue
+				}
+				.CtrlR => {
+					if self.searchLastIdx > 0 {
+						self.ApplySearch(history, self.searchLastIdx - 1)
+					} else {
+						self.ApplySearch(history, history.Len() - 1)
+					}
+					return .Continue
+				}
+				.Escape | .CtrlC => {
+					self.buf = self.searchSavedBuf
+					self.cursor = self.searchSavedCursor
+					self.searchMode = false
+					self.searchQuery = ""
+					self.searchLastIdx = -1
+					return .Continue
+				}
+				.Enter => {
+					let line = self.buf
+					self.Reset()
+					return .Submit(line)
+				}
+				_ => {
+					// Exit search mode keeping matched buffer, then handle editing key normally.
+					self.searchMode = false
+					self.searchQuery = ""
+					self.searchLastIdx = -1
+				}
+			}
+		}
+
+		match key {
+			.Text(s) => {
+				self.InsertText(s)
+				.Continue
+			}
+			.Left => {
+				self.cursor = self.PrevCharBoundary(self.cursor)
+				.Continue
+			}
+			.Right => {
+				self.cursor = self.NextCharBoundary(self.cursor)
+				.Continue
+			}
+			.Home => {
+				self.cursor = 0
+				.Continue
+			}
+			.End => {
+				self.cursor = self.buf.Len()
+				.Continue
+			}
+			.Backspace => {
+				if self.cursor > 0 {
+					let prev = self.PrevCharBoundary(self.cursor)
+					self.buf = self.buf.Slice(0, prev) + self.buf.Slice(self.cursor, self.buf.Len())
+					self.cursor = prev
+				}
+				.Continue
+			}
+			.Delete => {
+				if self.cursor < self.buf.Len() {
+					let next = self.NextCharBoundary(self.cursor)
+					self.buf = self.buf.Slice(0, self.cursor) + self.buf.Slice(next, self.buf.Len())
+				}
+				.Continue
+			}
+			.CtrlW => {
+				if self.cursor > 0 {
+					var p = self.cursor
+					for p > 0 && IsWordSpace(self.buf.ByteAt(p - 1)) {
+						p -= 1
+					}
+					for p > 0 && !IsWordSpace(self.buf.ByteAt(p - 1)) {
+						p -= 1
+					}
+					self.killBuf = self.buf.Slice(p, self.cursor)
+					self.buf = self.buf.Slice(0, p) + self.buf.Slice(self.cursor, self.buf.Len())
+					self.cursor = p
+				}
+				.Continue
+			}
+			.CtrlK => {
+				if self.cursor < self.buf.Len() {
+					self.killBuf = self.buf.Slice(self.cursor, self.buf.Len())
+					self.buf = self.buf.Slice(0, self.cursor)
+				}
+				.Continue
+			}
+			.CtrlU => {
+				if self.cursor > 0 {
+					self.killBuf = self.buf.Slice(0, self.cursor)
+					self.buf = self.buf.Slice(self.cursor, self.buf.Len())
+					self.cursor = 0
+				}
+				.Continue
+			}
+			.CtrlR => {
+				self.searchMode = true
+				self.searchQuery = ""
+				self.searchSavedBuf = self.buf
+				self.searchSavedCursor = self.cursor
+				self.searchLastIdx = history.Len()
+				.Continue
+			}
+			.Up => {
+				if !self.navigatingHistory {
+					self.draft = self.buf
+					self.navigatingHistory = true
+					history.ResetCursor()
+				}
+				match history.Prev() {
+					.Some(entry) => self.SetLine(entry)
+					.None => {}
+				}
+				.Continue
+			}
+			.Down => {
+				if !self.navigatingHistory {
+					return .Continue
+				}
+				match history.Next() {
+					.Some(entry) => self.SetLine(entry)
+					.None => {
+						self.SetLine(self.draft)
+						self.navigatingHistory = false
+					}
+				}
+				.Continue
+			}
+			.Tab => {
+				let res = completer.Complete(self.buf, self.cursor)
+				self.buf = res.line
+				self.cursor = res.cursor
+				.Complete(res.matches)
+			}
+			.Enter => {
+				let line = self.buf
+				self.Reset()
+				history.ResetCursor()
+				.Submit(line)
+			}
+			.Escape => .Continue
+			.CtrlC => {
+				self.Reset()
+				history.ResetCursor()
+				.Interrupt
+			}
+			.CtrlD => {
+				if self.buf.Len() == 0 {
+					.Eof
+				} else {
+					if self.cursor < self.buf.Len() {
+						let next = self.NextCharBoundary(self.cursor)
+						self.buf = self.buf.Slice(0, self.cursor) + self.buf.Slice(next, self.buf.Len())
+					}
+					.Continue
+				}
+			}
+		}
+	}
+}

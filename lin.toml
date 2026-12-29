@@ -1,6 +1,6 @@
 [package]
 name = "repl"
-version = "0.1.0"
+version = "0.1.1"
 lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Pure-Lin dual-mode embeddable REPL: persistent expr evaluation with multi-line balancing, meta commands, history search, and isolated :lin snippet execution."

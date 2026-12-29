@@ -1,5 +1,6 @@
 @file:When(BuildTarget.IS_TEST)
 
+import std.fs
 import std.testing
 
 @Test
@@ -105,4 +106,22 @@ fun TestConcurrentPipeDrainLargeOutputNoDeadlock(t: ^testing.Test) {
 	t.Equal(res.exitCode, 0)
 	t.Equal(res.stdout.Len(), 2560 * 64)
 	t.Equal(res.stderr.Len(), 1536 * 64)
+}
+
+@When(BuildTarget.HAS_FS && BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS)
+@Test
+fun TestRandomTempSuffixAndLoadFromTempDir(t: ^testing.Test) {
+	let s1 = t.AssertOk(RandomHexSuffix(16))
+	let s2 = t.AssertOk(RandomHexSuffix(16))
+	t.Equal(s1.Len(), 32)
+	t.Equal(s2.Len(), 32)
+	t.Assert(s1 != s2, "CSPRNG suffixes must be unique")
+
+	let dir = t.TempDir()
+	let scriptPath = dir + "/demo.repl"
+	t.AssertOk(fs.WriteText(scriptPath, "let a = 19\na + 23\n"))
+	var sess = ReplSession.New(ReplOptions{ noColor: true })
+	let res = sess.Step(":load " + scriptPath)
+	t.Equal(res.errText, "")
+	t.Assert(res.output.Contains("42"), ":load evaluated temp script")
 }

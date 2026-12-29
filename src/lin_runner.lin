@@ -5,10 +5,28 @@
 import std.fs
 import std.os
 import std.process
+import std.rand
 import std.strings
 import std.time
 
 const MAX_CAPTURE_BYTES: I64 = 1048576
+
+fun RandomHexSuffix(byteCount: I64) -> String ! ReplError {
+	let raw = match rand.Bytes(byteCount) {
+		.Ok(b) => b
+		.Err(e) => return .Err(ReplError.New(.Io, "failed to generate random temp dir suffix: " + e.ToString()))
+	}
+	let hex: Slice[U8] = b"0123456789abcdef"
+	let sb = StringBuilder.WithCapacity(raw.Len() * 2)
+	var i: I64 = 0
+	for i < raw.Len() {
+		let v = raw[i] as I64
+		sb.AppendByte(hex[(v >> 4) & 0x0F])
+		sb.AppendByte(hex[v & 0x0F])
+		i += 1
+	}
+	.Ok(sb.Build())
+}
 
 /// Result of executing an isolated `:lin` snippet or `:load` file.
 pub struct LinRunResult {
@@ -165,10 +183,41 @@ pub fun RunCommandBounded(
 	}
 
 	let startNs = time.NowNanos()
+	let sigSubOpt: ?os.SignalSubscription = match os.ShutdownSignal() {
+		.Ok(s) => .Some(s)
+		.Err(_) => .None
+	}
+	defer {
+		match sigSubOpt {
+			.Some(s) => {
+				var sub = s
+				sub.Close()
+			}
+			.None => {}
+		}
+	}
 	var exitCode: I64 = -1
 	var done = false
 	var timedOut = false
+	var interruptedSig: ?os.Signal = .None
 	for !done {
+		match sigSubOpt {
+			.Some(sub) => {
+				match sub.ch.TryRecv() {
+					.Ok(sig) => {
+						_ = child.Kill()
+						_ = child.Wait()
+						interruptedSig = .Some(sig)
+						done = true
+					}
+					_ => {}
+				}
+			}
+			.None => {}
+		}
+		if done {
+			break
+		}
 		match child.TryWait() {
 			.Ok(opt) => {
 				match opt {
@@ -217,6 +266,12 @@ pub fun RunCommandBounded(
 		.Some(t) => t.Join()
 		.None => ""
 	}
+	match interruptedSig {
+		.Some(sig) => {
+			return .Err(ReplError.New(.Io, ":lin execution interrupted by " + sig.ToString()))
+		}
+		.None => {}
+	}
 	if timedOut {
 		return .Err(ReplError.New(.Timeout, ":lin execution timed out after " + limitMs.ToString() + "ms"))
 	}
@@ -246,7 +301,8 @@ pub fun RunLinSource(linBin: String, mainSource: String, timeoutMs: I64) -> LinR
 	} else {
 		"lin"
 	}
-	let dir = os.TempDir() + "/lin_repl_run_" + time.NowNanos().ToString()
+	let suffix = try RandomHexSuffix(16)
+	let dir = os.TempDir() + "/lin_repl_run_" + suffix
 	let srcDir = dir + "/src"
 	match fs.EnsureDir(srcDir) {
 		.Ok(_) => {}

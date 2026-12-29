@@ -6,13 +6,13 @@ Pure-Lin dual-mode embeddable REPL built on `expr` and `ansi`.
 
 ## Requirements
 
-- Lin `>= 0.22.0`
+- Lin `>= 0.22.0-rc.1`
 
 ## Installation
 
 ```toml
 [dependencies]
-"lin-community/repl" = "0.1.0"
+"lin-community/repl" = ">=0.1.2"
 ```
 
 ## Features
@@ -38,6 +38,16 @@ fun Demo() {
 	s.Run(var io)
 }
 ```
+
+## Benchmarks
+
+Verified on `Lin 0.22.0-rc.1` (`aarch64-macos`, `lin bench --opt speed --samples 5 --time 200ms .`):
+
+| Benchmark | `0.1.1` Baseline | `0.1.2` Optimized | Speedup | Memory / Allocs (`0.1.1` -> `0.1.2`) |
+| --- | --- | --- | --- | --- |
+| `BenchHistorySearch1000` | `6.1 us` | `844.6 ns` | **7.22×** | `0 B / 0a` -> `0 B / 0a` |
+| `BenchSessionEvalTurn` | `9.8 us` | `3.8 us` | **2.58×** | `11.8 KB / 20a` -> `3.1 KB / 11a` |
+| `BenchCheckInputBalance` | `106.5 ns` | `78.7 ns` | **1.35×** | `0 B / 0a` -> `0 B / 0a` |
 
 ## License
 

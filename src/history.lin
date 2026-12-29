@@ -1,78 +1,159 @@
-//! Bounded REPL command history with consecutive deduplication and reverse substring search.
+//! Bounded REPL command history with O(1) ring storage, consecutive deduplication, and reverse substring search.
 
-import std.strings
+@Inline
+@NoGC
+fun TrimAsciiWs(s: String) -> String {
+	let bs = s.Bytes()
+	let n = bs.Len()
+	var lo: I64 = 0
+	for lo < n {
+		let b = bs[lo]
+		if b != b' ' && b != b'\t' && b != b'\n' && b != b'\r' {
+			break
+		}
+		lo += 1
+	}
+	var hi = n
+	for hi > lo {
+		let b = bs[hi - 1]
+		if b != b' ' && b != b'\t' && b != b'\n' && b != b'\r' {
+			break
+		}
+		hi -= 1
+	}
+	if lo == 0 && hi == n {
+		s
+	} else {
+		s.Slice(lo, hi)
+	}
+}
 
-/// Bounded ring-like command history with cursor navigation.
+@Inline
+@NoGC
+fun PresenceBit(b: U8) -> U64 {
+	if b >= b'a' && b <= b'z' {
+		1u64 << ((b - b'a') as U64)
+	} else if b >= b'0' && b <= b'9' {
+		1u64 << ((26 + (b - b'0') as I64) as U64)
+	} else if b >= b'A' && b <= b'Z' {
+		1u64 << ((36 + (b - b'A') as I64) as U64)
+	} else if b == b'_' {
+		1u64 << 62u64
+	} else {
+		1u64 << 63u64
+	}
+}
+
+@NoGC
+fun ComputePresenceMask(bs: Slice[U8]) -> U64 {
+	let n = bs.Len()
+	var mask: U64 = 0u64
+	var i: I64 = 0
+	for i < n {
+		mask = mask | PresenceBit(bs[i])
+		i += 1
+	}
+	mask
+}
+
+/// Bounded ring-buffer command history with O(1) push and cursor navigation.
 pub struct History {
 	entries: List[String]
+	masks: List[U64] = []
 	maxEntries: I64
 	cursor: I64
+	head: I64 = 0
+	count: I64 = 0
 }
 
 def History {
 	pub fun New(maxEntries: I64) -> History {
 		let cap = if maxEntries > 0 { maxEntries } else { 256 }
-		History{ entries: []; maxEntries: cap; cursor: 0 }
+		History{
+			entries: []
+			masks: []
+			maxEntries: cap
+			cursor: 0
+			head: 0
+			count: 0
+		}
 	}
 
 	pub fun Len(self) -> I64 {
-		self.entries.Len()
+		self.count
+	}
+
+	@Inline
+	fun EntryAt(self, logicalIdx: I64) -> String {
+		if self.head == 0 {
+			self.entries[logicalIdx]
+		} else {
+			var phys = self.head + logicalIdx
+			if phys >= self.maxEntries {
+				phys -= self.maxEntries
+			}
+			self.entries[phys]
+		}
 	}
 
 	/// Appends `entry` unless empty or identical to the most recent entry, and resets cursor.
 	pub fun Push(var self, entry: String) {
-		let trimmed = entry.Trim()
+		let trimmed = TrimAsciiWs(entry)
 		if trimmed.Len() == 0 {
 			return
 		}
-		if self.entries.Len() > 0 && self.entries[self.entries.Len() - 1] == trimmed {
-			self.cursor = self.entries.Len()
+		if self.count > 0 && self.EntryAt(self.count - 1) == trimmed {
+			self.cursor = self.count
 			return
 		}
-		if self.entries.Len() >= self.maxEntries {
-			// Compact by dropping the oldest entry while keeping bounded memory.
-			let next = List[String].WithCapacity(self.maxEntries)
-			var i: I64 = 1
-			for i < self.entries.Len() {
-				next.Push(self.entries[i])
-				i += 1
+		let mask = ComputePresenceMask(trimmed.Bytes())
+		if self.count < self.maxEntries {
+			self.entries.Push(trimmed)
+			self.masks.Push(mask)
+			self.count += 1
+		} else {
+			self.entries[self.head] = trimmed
+			self.masks[self.head] = mask
+			let nextHead = self.head + 1
+			self.head = if nextHead >= self.maxEntries {
+				0
+			} else {
+				nextHead
 			}
-			self.entries = next
 		}
-		self.entries.Push(trimmed)
-		self.cursor = self.entries.Len()
+		self.cursor = self.count
 	}
 
 	pub fun ResetCursor(var self) {
-		self.cursor = self.entries.Len()
+		self.cursor = self.count
 	}
 
 	/// Moves backward one entry in history, returning `.None` when empty.
 	pub fun Prev(var self) -> ?String {
-		if self.entries.Len() == 0 {
+		if self.count == 0 {
 			return .None
 		}
 		if self.cursor > 0 {
 			self.cursor -= 1
 		}
-		.Some(self.entries[self.cursor])
+		.Some(self.EntryAt(self.cursor))
 	}
 
 	/// Moves forward one entry in history, returning `.None` past the newest entry.
 	pub fun Next(var self) -> ?String {
-		if self.cursor >= self.entries.Len() {
+		if self.cursor >= self.count {
 			return .None
 		}
 		self.cursor += 1
-		if self.cursor >= self.entries.Len() {
+		if self.cursor >= self.count {
 			return .None
 		}
-		.Some(self.entries[self.cursor])
+		.Some(self.EntryAt(self.cursor))
 	}
 
 	/// Searches backward for the most recent entry containing `query`.
 	pub fun SearchReverse(self, query: String) -> ?String {
-		match self.SearchReverseFrom(query, self.entries.Len() - 1) {
+		match self.SearchReverseFrom(query, self.count - 1) {
 			.Some(hit) => .Some(hit.1)
 			.None => .None
 		}
@@ -81,31 +162,66 @@ def History {
 	/// Searches backward starting at `startIndex` (inclusive) for an entry containing `query`.
 	/// Returns `(index, entry)` so repeated Ctrl-R presses can step to older matches.
 	pub fun SearchReverseFrom(self, query: String, startIndex: I64) -> ?struct(I64, String) {
-		if self.entries.Len() == 0 || startIndex < 0 {
+		if self.count == 0 || startIndex < 0 {
 			return .None
 		}
-		var i = if startIndex < self.entries.Len() {
+		let start = if startIndex < self.count {
 			startIndex
 		} else {
-			self.entries.Len() - 1
+			self.count - 1
 		}
-		let q = query.Trim()
+		let q = TrimAsciiWs(query)
 		if q.Len() == 0 {
-			return .Some(.(i, self.entries[i]))
+			return .Some(.(start, self.EntryAt(start)))
 		}
-		for i >= 0 {
-			if self.entries[i].Contains(q) {
-				return .Some(.(i, self.entries[i]))
+		let qMask = ComputePresenceMask(q.Bytes())
+		let masks = self.masks.AsSlice()
+		if self.head == 0 {
+			var i = start
+			for i >= 0 {
+				if (masks[i] & qMask) == qMask && self.entries[i].Contains(q) {
+					return .Some(.(i, self.entries[i]))
+				}
+				i -= 1
 			}
-			i -= 1
+			return .None
+		}
+		var logical = start
+		var phys = self.head + start
+		if phys >= self.maxEntries {
+			phys -= self.maxEntries
+		}
+		for logical >= 0 {
+			if (masks[phys] & qMask) == qMask && self.entries[phys].Contains(q) {
+				return .Some(.(logical, self.entries[phys]))
+			}
+			logical -= 1
+			phys = if phys == 0 {
+				self.maxEntries - 1
+			} else {
+				phys - 1
+			}
 		}
 		.None
 	}
 
 	pub fun All(self) -> List[String] {
-		let out = List[String].WithCapacity(self.entries.Len())
-		var i: I64 = 0
-		for i < self.entries.Len() {
+		let out = List[String].WithCapacity(self.count)
+		if self.head == 0 {
+			var i: I64 = 0
+			for i < self.count {
+				out.Push(self.entries[i])
+				i += 1
+			}
+			return out
+		}
+		var i = self.head
+		for i < self.maxEntries {
+			out.Push(self.entries[i])
+			i += 1
+		}
+		i = 0
+		for i < self.head {
 			out.Push(self.entries[i])
 			i += 1
 		}

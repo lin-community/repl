@@ -125,3 +125,44 @@ fun TestRandomTempSuffixAndLoadFromTempDir(t: ^testing.Test) {
 	t.Equal(res.errText, "")
 	t.Assert(res.output.Contains("42"), ":load evaluated temp script")
 }
+
+@Test
+fun TestHistoryRingWrapAroundPresenceMaskAndBalanceEdges(t: ^testing.Test) {
+	// Wrap around a small ring buffer (cap=4) across 10 pushes + consecutive dedupe at wrap boundary.
+	var h = History.New(4)
+	var i: I64 = 0
+	for i < 10 {
+		h.Push("cmd_" + i.ToString() + "_中文")
+		i += 1
+	}
+	h.Push("cmd_9_中文") // consecutive duplicate ignored at wrap boundary
+	t.Equal(h.Len(), 4)
+	let all = h.All()
+	t.Equal(all.Len(), 4)
+	t.Equal(all[0], "cmd_6_中文")
+	t.Equal(all[1], "cmd_7_中文")
+	t.Equal(all[2], "cmd_8_中文")
+	t.Equal(all[3], "cmd_9_中文")
+
+	// Reverse search across wrapped ring buffer (both ASCII and UTF-8 queries).
+	t.Equal(h.SearchReverse("cmd_6") ?? "", "cmd_6_中文")
+	t.Equal(h.SearchReverse("中文") ?? "", "cmd_9_中文")
+	match h.SearchReverseFrom("中文", 2) {
+		.Some(hit) => {
+			t.Equal(hit.0, 2)
+			t.Equal(hit.1, "cmd_8_中文")
+		}
+		.None => t.Fail("expected wrapped SearchReverseFrom hit at logical index 2")
+	}
+	t.Assert(h.SearchReverse("cmd_1").IsNone())
+
+	// Escaped quotes inside strings and # comments in CheckInputComplete.
+	match CheckInputComplete(#""escaped \" (quote)" + 1 # (unclosed in comment"#) {
+		.Complete => {}
+		_ => t.Fail("escaped quote + # comment must be Complete")
+	}
+	match CheckInputComplete(#""unterminated \"#) {
+		.Incomplete => {}
+		_ => t.Fail("trailing backslash inside quote must be Incomplete")
+	}
+}

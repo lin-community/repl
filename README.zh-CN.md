@@ -6,13 +6,13 @@
 
 ## 环境要求
 
-- Lin `>= 0.22.0`
+- Lin `>= 0.22.0-rc.1`
 
 ## 安装
 
 ```toml
 [dependencies]
-"lin-community/repl" = "0.1.0"
+"lin-community/repl" = ">=0.1.2"
 ```
 
 ## 核心特性
@@ -38,6 +38,16 @@ fun Demo() {
 	s.Run(var io)
 }
 ```
+
+## 基准测试
+
+在 `Lin 0.22.0-rc.1`（`aarch64-macos`，`lin bench --opt speed --samples 5 --time 200ms .`）上实测：
+
+| 基准项 | `0.1.1` 基线 | `0.1.2` 优化后 | 加速比 | 内存 / 分配次数（`0.1.1` -> `0.1.2`） |
+| --- | --- | --- | --- | --- |
+| `BenchHistorySearch1000` | `6.1 us` | `844.6 ns` | **7.22×** | `0 B / 0a` -> `0 B / 0a` |
+| `BenchSessionEvalTurn` | `9.8 us` | `3.8 us` | **2.58×** | `11.8 KB / 20a` -> `3.1 KB / 11a` |
+| `BenchCheckInputBalance` | `106.5 ns` | `78.7 ns` | **1.35×** | `0 B / 0a` -> `0 B / 0a` |
 
 ## 许可证
 

@@ -9,50 +9,40 @@ pub enum InputStatus {
 	Error(String)
 }
 
-/// Checks whether `src` has balanced `()`, `[]`, `{}`, and closed string literals.
-/// Comments starting with `#` or `//` run to end-of-line and are ignored for balancing.
-pub fun CheckInputComplete(src: String) -> InputStatus {
-	let n = src.Len()
+@NoGC
+fun CheckBalanceCode(bs: Slice[U8]) -> I64 {
+	// Returns: 0 = Complete, 1 = Incomplete, 2 = depth exceeded, 3 = unmatched close, 4 = mismatched close.
+	let n = bs.Len()
 	var stack: Array[U8, 128] = Array.Zero()
 	var depth: I64 = 0
-	var quote: U8 = 0u8
-	var escaped = false
 	var i: I64 = 0
 
 	for i < n {
-		let b = src.ByteAt(i)
-		if quote != 0u8 {
-			if escaped {
-				escaped = false
-			} else if b == b'\\' {
-				escaped = true
-			} else if b == quote {
-				quote = 0u8
-			}
-			i += 1
-			continue
-		}
-		if b == b'#' {
-			for i < n && src.ByteAt(i) != b'\n' {
-				i += 1
-			}
-			continue
-		}
-		if b == b'/' && n - i >= 2 && src.ByteAt(i + 1) == b'/' {
-			i += 2
-			for i < n && src.ByteAt(i) != b'\n' {
-				i += 1
-			}
-			continue
-		}
+		let b = bs[i]
 		if b == b'"' || b == b'\'' {
-			quote = b
+			let quote = b
 			i += 1
+			var closed = false
+			for i < n {
+				let c = bs[i]
+				if c == b'\\' {
+					i += 2
+				} else if c == quote {
+					i += 1
+					closed = true
+					break
+				} else {
+					i += 1
+				}
+			}
+			if !closed {
+				return 1
+			}
 			continue
 		}
 		if b == b'(' || b == b'[' || b == b'{' {
 			if depth >= MAX_BALANCE_DEPTH {
-				return InputStatus.Error("nesting depth exceeds maximum (128)")
+				return 2
 			}
 			stack[depth] = b
 			depth += 1
@@ -61,22 +51,50 @@ pub fun CheckInputComplete(src: String) -> InputStatus {
 		}
 		if b == b')' || b == b']' || b == b'}' {
 			if depth == 0 {
-				return InputStatus.Error("unmatched closing delimiter")
+				return 3
 			}
 			let open = stack[depth - 1]
 			let ok = (open == b'(' && b == b')') || (open == b'[' && b == b']') || (open == b'{' && b == b'}')
 			if !ok {
-				return InputStatus.Error("mismatched closing delimiter")
+				return 4
 			}
 			depth -= 1
 			i += 1
 			continue
 		}
+		if b == b'#' {
+			i += 1
+			for i < n && bs[i] != b'\n' {
+				i += 1
+			}
+			continue
+		}
+		if b == b'/' && i + 1 < n && bs[i + 1] == b'/' {
+			i += 2
+			for i < n && bs[i] != b'\n' {
+				i += 1
+			}
+			continue
+		}
 		i += 1
 	}
 
-	if quote != 0u8 || depth > 0 {
-		return InputStatus.Incomplete
+	if depth > 0 { 1 } else { 0 }
+}
+
+/// Checks whether `src` has balanced `()`, `[]`, `{}`, and closed string literals.
+/// Comments starting with `#` or `//` run to end-of-line and are ignored for balancing.
+pub fun CheckInputComplete(src: String) -> InputStatus {
+	let code = CheckBalanceCode(src.Bytes())
+	if code == 0 {
+		InputStatus.Complete
+	} else if code == 1 {
+		InputStatus.Incomplete
+	} else if code == 2 {
+		InputStatus.Error("nesting depth exceeds maximum (128)")
+	} else if code == 3 {
+		InputStatus.Error("unmatched closing delimiter")
+	} else {
+		InputStatus.Error("mismatched closing delimiter")
 	}
-	InputStatus.Complete
 }

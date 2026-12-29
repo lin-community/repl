@@ -9,10 +9,8 @@ pub struct CompletionResult {
 	pub matches: List[String]
 }
 
-const DEFAULT_META_COMMANDS: Slice[String] = [
-	":h", ":help", ":history", ":lin", ":load", ":q", ":quit", ":reset", ":time", ":type", ":vars",
-]
-
+@Inline
+@NoGC
 fun IsCompIdentByte(b: U8) -> Bool {
 	(b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'_'
 }
@@ -83,12 +81,18 @@ pub struct Completer {
 
 def Completer {
 	pub fun New() -> Completer {
-		let cmds = List[String].WithCapacity(DEFAULT_META_COMMANDS.Len())
-		var i: I64 = 0
-		for i < DEFAULT_META_COMMANDS.Len() {
-			cmds.Push(DEFAULT_META_COMMANDS[i])
-			i += 1
-		}
+		let cmds = List[String].WithCapacity(11)
+		cmds.Push(":h")
+		cmds.Push(":help")
+		cmds.Push(":history")
+		cmds.Push(":lin")
+		cmds.Push(":load")
+		cmds.Push(":q")
+		cmds.Push(":quit")
+		cmds.Push(":reset")
+		cmds.Push(":time")
+		cmds.Push(":type")
+		cmds.Push(":vars")
 		Completer{ metaCommands: cmds; symbols: [] }
 	}
 

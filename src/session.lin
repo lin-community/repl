@@ -43,43 +43,48 @@ fun ValueTypeName(v: expr.ExprValue) -> String {
 	}
 }
 
+@Inline
+@NoGC
 fun IsIdentStart(b: U8) -> Bool {
 	(b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'_'
 }
 
+@Inline
+@NoGC
 fun IsIdentContinue(b: U8) -> Bool {
 	IsIdentStart(b) || (b >= b'0' && b <= b'9')
 }
 
 /// Parses `let <ident> = <rhs>` if `src` is a variable binding statement.
 fun ParseLetBinding(src: String) -> ?struct(String, String) {
-	if !src.StartsWith("let ") && !src.StartsWith("let\t") {
+	let bs = src.Bytes()
+	let n = bs.Len()
+	if n < 5 || bs[0] != b'l' || bs[1] != b'e' || bs[2] != b't' || (bs[3] != b' ' && bs[3] != b'\t') {
 		return .None
 	}
-	let n = src.Len()
 	var i: I64 = 4
-	for i < n && (src.ByteAt(i) == b' ' || src.ByteAt(i) == b'\t') {
+	for i < n && (bs[i] == b' ' || bs[i] == b'\t') {
 		i += 1
 	}
-	if i >= n || !IsIdentStart(src.ByteAt(i)) {
+	if i >= n || !IsIdentStart(bs[i]) {
 		return .None
 	}
 	let nameStart = i
-	for i < n && IsIdentContinue(src.ByteAt(i)) {
+	for i < n && IsIdentContinue(bs[i]) {
 		i += 1
 	}
 	let name = src.Slice(nameStart, i)
-	for i < n && (src.ByteAt(i) == b' ' || src.ByteAt(i) == b'\t') {
+	for i < n && (bs[i] == b' ' || bs[i] == b'\t') {
 		i += 1
 	}
-	if i >= n || src.ByteAt(i) != b'=' {
+	if i >= n || bs[i] != b'=' {
 		return .None
 	}
 	// Avoid misclassifying `==` as assignment.
-	if i + 1 < n && src.ByteAt(i + 1) == b'=' {
+	if i + 1 < n && bs[i + 1] == b'=' {
 		return .None
 	}
-	let rhs = src.Slice(i + 1, n).Trim()
+	let rhs = TrimAsciiWs(src.Slice(i + 1, n))
 	.Some(.(name, rhs))
 }
 
@@ -91,16 +96,21 @@ fun FormatErrorText(msg: String, noColor: Bool) -> String {
 	}
 }
 
+const REPL_HELP_TEXT: String = """
+	Commands:
+	  :help           Show this help message
+	  :vars           List bound variables
+	  :reset          Clear all variable bindings and :lin definitions
+	  :type <expr>    Show evaluated type name of an expression
+	  :time <expr>    Evaluate and print elapsed microseconds
+	  :history        Show command history
+	  :load <path>    Load and execute expressions from a file
+	  :lin <code>     Run a Lin snippet in an isolated temp module
+	  :quit / :q      Exit the REPL
+	""" + "\n"
+
 fun HelpText() -> String {
-	"Commands:\n" + "  :help           Show this help message\n" +
-		"  :vars           List bound variables\n" +
-		"  :reset          Clear all variable bindings and :lin definitions\n" +
-		"  :type <expr>    Show evaluated type name of an expression\n" +
-		"  :time <expr>    Evaluate and print elapsed microseconds\n" +
-		"  :history        Show command history\n" +
-		"  :load <path>    Load and execute expressions from a file\n" +
-		"  :lin <code>     Run a Lin snippet in an isolated temp module\n" +
-		"  :quit / :q      Exit the REPL\n"
+	REPL_HELP_TEXT
 }
 
 def ReplSession {
@@ -161,10 +171,14 @@ def ReplSession {
 	}
 
 	pub fun EvalExpr(var self, code: String) -> expr.ExprValue ! ReplError {
-		let trimmed = code.Trim()
+		let trimmed = TrimAsciiWs(code)
 		if trimmed.Len() == 0 {
 			return .Err(ReplError.New(.Syntax, "empty expression"))
 		}
+		self.EvalTrimmedExpr(trimmed)
+	}
+
+	fun EvalTrimmedExpr(var self, trimmed: String) -> expr.ExprValue ! ReplError {
 		match ParseLetBinding(trimmed) {
 			.Some(binding) => {
 				let name = binding.0
@@ -349,22 +363,40 @@ def ReplSession {
 
 	/// Feeds one input line into the session, handling continuation blocks, meta commands, and errors.
 	pub fun Step(var self, rawLine: String) -> TurnResult {
-		let trimmed = rawLine.Trim()
-		if self.pending.Len() == 0 {
+		let hasPending = self.pending.Len() > 0
+		if !hasPending {
+			let trimmed = TrimAsciiWs(rawLine)
 			if trimmed.Len() == 0 {
 				return TurnResult{}
 			}
-			if trimmed.StartsWith(":") {
+			if trimmed.ByteAt(0) == b':' {
 				self.history.Push(trimmed)
 				return self.HandleMeta(trimmed)
 			}
+			let code = CheckBalanceCode(trimmed.Bytes())
+			if code == 1 {
+				self.pending = rawLine
+				return TurnResult{ continuing: true }
+			}
+			if code != 0 {
+				self.history.Push(trimmed)
+				let msg = if code == 2 {
+					"nesting depth exceeds maximum (128)"
+				} else if code == 3 {
+					"unmatched closing delimiter"
+				} else {
+					"mismatched closing delimiter"
+				}
+				return TurnResult{ errText: FormatErrorText(msg, self.opts.noColor) }
+			}
+			self.history.Push(trimmed)
+			return match self.EvalTrimmedExpr(trimmed) {
+				.Ok(v) => TurnResult{ output: v.ToString() }
+				.Err(e) => TurnResult{ errText: FormatErrorText(e.ToString(), self.opts.noColor) }
+			}
 		}
 
-		let combined = if self.pending.Len() > 0 {
-			self.pending + "\n" + rawLine
-		} else {
-			rawLine
-		}
+		let combined = self.pending + "\n" + rawLine
 		match CheckInputComplete(combined) {
 			.Incomplete => {
 				self.pending = combined

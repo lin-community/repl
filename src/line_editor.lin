@@ -32,11 +32,13 @@ pub enum EditAction {
 	Eof
 }
 
+const REPL_ASCII_PRINTABLE: String = ##" !"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\]^_`abcdefghijklmnopqrstuvwxyz{|}~"##
+
 /// Decodes raw terminal bytes (including ANSI arrow/Home/End/Delete escapes and Ctrl keys)
 /// into logical `KeyEvent` values.
 pub fun DecodeKeyBytes(bytes: Slice[U8]) -> List[KeyEvent] {
-	let out: List[KeyEvent] = []
 	let n = bytes.Len()
+	let out = List[KeyEvent].WithCapacity(n)
 	var i: I64 = 0
 	for i < n {
 		let b = bytes[i]
@@ -105,7 +107,12 @@ pub fun DecodeKeyBytes(bytes: Slice[U8]) -> List[KeyEvent] {
 			out.Push(.Tab)
 		} else if b == b'\r' || b == b'\n' {
 			out.Push(.Enter)
-		} else if b >= 0x20u8 {
+		} else if b >= 0x20u8 && b <= 0x7Eu8 {
+			let idx = (b - 0x20u8) as I64
+			out.Push(.Text(REPL_ASCII_PRINTABLE.Slice(idx, idx + 1)))
+			i += 1
+			continue
+		} else if b >= 0x80u8 {
 			// Consume full UTF-8 sequence as one Text event.
 			var width: I64 = 1
 			if (b & 0xE0u8) == 0xC0u8 && n - i >= 2 {

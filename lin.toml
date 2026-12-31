@@ -1,7 +1,7 @@
 [package]
 name = "repl"
-version = "0.1.2"
-lin = ">=0.22.0-rc.1"
+version = "0.1.3"
+lin = ">=0.22.0"
 entry = "src"
 description = "Pure-Lin dual-mode embeddable REPL: persistent expr evaluation with multi-line balancing, meta commands, history search, and isolated :lin snippet execution."
 description_zh = "纯 Lin 双模式可嵌入 REPL：支持持久化 expr 求值、多行括号/引号配平、元命令、历史检索与隔离临时模块 :lin 增量代码片执行。"

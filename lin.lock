@@ -5,9 +5,9 @@ version = 1
 name = "ansi"
 git = "https://github.com/lin-community/ansi.git"
 requested = "version:>=0.1.2"
-rev = "1161371d365bcd8ddc1c3aeffd948c8e40264795"
+rev = "b1989bebbf9f1559360e4bc929a327433791ce51"
 pkg = "lin-community/ansi"
-version = "0.1.6"
+version = "0.1.7"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]

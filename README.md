@@ -6,13 +6,13 @@ Pure-Lin dual-mode embeddable REPL built on `expr` and `ansi`.
 
 ## Requirements
 
-- Lin `>= 0.22.0-rc.1`
+- Lin `>= 0.22.0`
 
 ## Installation
 
 ```toml
 [dependencies]
-"lin-community/repl" = ">=0.1.2"
+"lin-community/repl" = "^0.1.4"
 ```
 
 ## Features

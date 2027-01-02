@@ -6,13 +6,13 @@
 
 ## 环境要求
 
-- Lin `>= 0.22.0-rc.1`
+- Lin `>= 0.22.0`
 
 ## 安装
 
 ```toml
 [dependencies]
-"lin-community/repl" = ">=0.1.2"
+"lin-community/repl" = "^0.1.4"
 ```
 
 ## 核心特性
